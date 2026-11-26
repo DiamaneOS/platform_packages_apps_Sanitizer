@@ -21,6 +21,9 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.Gainmap;
+import android.graphics.ImageDecoder;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
@@ -41,7 +44,9 @@ import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import de.diamaneos.sanitizer.decode.DecodeChecks;
 import de.diamaneos.sanitizer.decode.DecodeRequest;
+import de.diamaneos.sanitizer.decode.Frames;
 import de.diamaneos.sanitizer.decode.IDecodeService;
 import de.diamaneos.sanitizer.decode.ImageInfo;
 import de.diamaneos.sanitizer.decode.MetadataRecord;
@@ -531,6 +536,9 @@ public class SelfTestActivity extends Activity {
             fail("binder metadata", "status " + m.status + " orientation " + m.orientation + " exposure '"
                     + m.exposureTime + "' doc '" + m.documentId + "'");
         }
+        colourCheck(s, new File(images, "p3-chart.jpg"));
+        framesCheck(s, new File(images, "anim.gif"));
+        gainmapCheck(s, new File(images, "ultrahdr.jpg"));
         Thumbnail bad = s.decodeThumbnail(request(photo), 0, 10);
         if (bad.status == IDecodeService.STATUS_INVALID) {
             pass("binder refuses a zero box", "");
@@ -538,6 +546,168 @@ public class SelfTestActivity extends Activity {
             fail("binder refuses a zero box", "status " + bad.status);
         }
         unbindService(mConnection);
+    }
+
+    /**
+     * The Display P3 chart through the service against Android's own decode in this app (test builds only): the same
+     * colour space, and every patch of a 10 x 8 grid within 3 levels. Skipped when the chart was not pushed.
+     */
+    private void colourCheck(IDecodeService s, File chart) throws Exception {
+        if (!chart.exists()) {
+            pass("binder colour", "skipped, no " + chart);
+            return;
+        }
+        Thumbnail t = s.decodeThumbnail(request(chart), 4096, 4096);
+        String broken = DecodeChecks.check(t, 4096, 4096);
+        if (broken != null || t.status != IDecodeService.STATUS_OK || t.rotation != 0) {
+            fail("binder colour", "thumbnail " + broken + " status " + t.status);
+            return;
+        }
+        byte[] frame = new byte[t.width * t.height * 4];
+        for (int i = 0; i * t.stripeRows < t.height; i++) {
+            byte[] stripe = s.readStripe(t.handle, i);
+            if (DecodeChecks.check(t, i, stripe) != null) {
+                fail("binder colour", "stripe " + i);
+                return;
+            }
+            System.arraycopy(stripe, 0, frame, i * t.stripeRows * t.width * 4, stripe.length);
+        }
+        s.release(t.handle);
+        Bitmap vm = Bitmap.createBitmap(t.width, t.height, Bitmap.Config.ARGB_8888, true, DecodeChecks.colorSpaceOf(t));
+        vm.copyPixelsFromBuffer(ByteBuffer.wrap(frame));
+        Bitmap ref = ImageDecoder.decodeBitmap(ImageDecoder.createSource(chart),
+                (d, info, src) -> d.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE));
+        if (ref.getWidth() != vm.getWidth() || ref.getHeight() != vm.getHeight()
+                || !ref.getColorSpace().equals(vm.getColorSpace())) {
+            fail("binder colour", "Android " + ref.getWidth() + "x" + ref.getHeight() + " " + ref.getColorSpace()
+                    + ", VM " + vm.getWidth() + "x" + vm.getHeight() + " " + vm.getColorSpace());
+            return;
+        }
+        ByteBuffer a = ByteBuffer.allocate(vm.getByteCount()), b = ByteBuffer.allocate(ref.getByteCount());
+        vm.copyPixelsToBuffer(a);
+        ref.copyPixelsToBuffer(b);
+        double worst = 0;
+        int w = vm.getWidth(), h = vm.getHeight();
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 10; c++) {
+                double[] sa = new double[3], sb = new double[3];
+                int n = 0;
+                for (int y = r * h / 8 + 4; y < (r + 1) * h / 8 - 4; y++) {
+                    for (int x = c * w / 10 + 4; x < (c + 1) * w / 10 - 4; x++, n++) {
+                        int i = (y * w + x) * 4;
+                        for (int k = 0; k < 3; k++) {
+                            sa[k] += a.get(i + k) & 0xff;
+                            sb[k] += b.get(i + k) & 0xff;
+                        }
+                    }
+                }
+                for (int k = 0; k < 3 && n > 0; k++) worst = Math.max(worst, Math.abs(sa[k] - sb[k]) / n);
+            }
+        }
+        if (worst <= 3) {
+            pass("binder colour", vm.getColorSpace().getName() + ", largest patch difference "
+                    + String.format(java.util.Locale.ROOT, "%.2f", worst) + " levels");
+        } else {
+            fail("binder colour", "largest patch difference " + worst + " levels");
+        }
+    }
+
+    /** An animated GIF frame by frame through the service: five checked frames with their times. */
+    private void framesCheck(IDecodeService s, File gif) throws Exception {
+        if (!gif.exists()) {
+            pass("binder frames", "skipped, no " + gif);
+            return;
+        }
+        Frames f = s.decodeFrames(request(gif), 512, 512);
+        String broken = DecodeChecks.check(f, 512, 512);
+        if (broken != null || f.status != IDecodeService.STATUS_OK || f.frameCount != 5) {
+            fail("binder frames", "frames " + broken + " status " + f.status + " count " + f.frameCount);
+            return;
+        }
+        int rows = f.frameCount * f.height;
+        long total = 0;
+        for (int i = 0; i * f.stripeRows < rows; i++) {
+            byte[] stripe = s.readStripe(f.handle, i);
+            if (DecodeChecks.check(f, i, stripe) != null) {
+                fail("binder frames", "stripe " + i);
+                return;
+            }
+            total += stripe.length;
+        }
+        s.release(f.handle);
+        if (total == (long) rows * f.width * 4) {
+            pass("binder frames", f.frameCount + " frames of " + f.width + "x" + f.height + ", loops " + f.loopCount);
+        } else {
+            fail("binder frames", "total " + total);
+        }
+    }
+
+    /**
+     * An Ultra HDR photo through the service against Android's own decode in this app: a gain map of the same size,
+     * the same parameters, every pixel within 2 levels. Skipped when the photo was not pushed.
+     */
+    private void gainmapCheck(IDecodeService s, File photo) throws Exception {
+        if (!photo.exists()) {
+            pass("binder gain map", "skipped, no " + photo);
+            return;
+        }
+        Thumbnail t = s.decodeThumbnail(request(photo), 4096, 4096);
+        String broken = DecodeChecks.check(t, 4096, 4096);
+        if (broken != null || t.status != IDecodeService.STATUS_OK || t.gainmapWidth == 0) {
+            fail("binder gain map", "thumbnail " + broken + " status " + t.status + " gain " + t.gainmapWidth);
+            return;
+        }
+        byte[] gain = new byte[t.gainmapWidth * t.gainmapHeight * 4];
+        for (int i = 0; i * t.gainmapStripeRows < t.gainmapHeight; i++) {
+            byte[] stripe = s.readGainmapStripe(t.handle, i);
+            if (DecodeChecks.checkGainmap(t, i, stripe) != null) {
+                fail("binder gain map", "stripe " + i);
+                return;
+            }
+            System.arraycopy(stripe, 0, gain, i * t.gainmapStripeRows * t.gainmapWidth * 4, stripe.length);
+        }
+        s.release(t.handle);
+        Gainmap vm = DecodeChecks.gainmapOf(t, gain);
+        Bitmap ref = ImageDecoder.decodeBitmap(ImageDecoder.createSource(photo),
+                (d, info, src) -> d.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE));
+        Gainmap g = ref.getGainmap();
+        Bitmap rc = g == null ? null : g.getGainmapContents();
+        Bitmap vc = vm.getGainmapContents();
+        if (rc == null || rc.getWidth() != vc.getWidth() || rc.getHeight() != vc.getHeight()) {
+            fail("binder gain map", "Android " + (rc == null ? "none" : rc.getWidth() + "x" + rc.getHeight())
+                    + ", VM " + vc.getWidth() + "x" + vc.getHeight());
+            return;
+        }
+        float[][] mine = {vm.getRatioMin(), vm.getRatioMax(), vm.getGamma(), vm.getEpsilonSdr(), vm.getEpsilonHdr(),
+                {vm.getMinDisplayRatioForHdrTransition(), vm.getDisplayRatioForFullHdr()}};
+        float[][] theirs = {g.getRatioMin(), g.getRatioMax(), g.getGamma(), g.getEpsilonSdr(), g.getEpsilonHdr(),
+                {g.getMinDisplayRatioForHdrTransition(), g.getDisplayRatioForFullHdr()}};
+        for (int i = 0; i < mine.length; i++) {
+            for (int k = 0; k < mine[i].length; k++) {
+                if (Math.abs(mine[i][k] - theirs[i][k]) > 1e-3f * Math.max(1f, Math.abs(theirs[i][k]))) {
+                    fail("binder gain map", "parameter " + i + "." + k + ": Android " + theirs[i][k] + ", VM "
+                            + mine[i][k]);
+                    return;
+                }
+            }
+        }
+        // Android keeps a grey gain map as ALPHA_8, the service sends it as RGBA with equal channels.
+        boolean alphaOnly = rc.getConfig() == Bitmap.Config.ALPHA_8;
+        int worst = 0;
+        for (int y = 0; y < vc.getHeight(); y++) {
+            for (int x = 0; x < vc.getWidth(); x++) {
+                int a = vc.getPixel(x, y), b = rc.getPixel(x, y);
+                int va = android.graphics.Color.red(a);
+                int vb = alphaOnly ? android.graphics.Color.alpha(b) : android.graphics.Color.red(b);
+                worst = Math.max(worst, Math.abs(va - vb));
+            }
+        }
+        if (worst <= 2) {
+            pass("binder gain map", vc.getWidth() + "x" + vc.getHeight() + ", largest difference " + worst
+                    + " levels");
+        } else {
+            fail("binder gain map", "largest difference " + worst + " levels");
+        }
     }
 
     private void checkThumbnail(IDecodeService s, String what, Thumbnail t, int w, int h, int rotation)

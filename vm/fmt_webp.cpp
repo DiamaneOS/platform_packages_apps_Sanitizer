@@ -162,6 +162,19 @@ bool decode_first_frame(const uint8_t* data, size_t size, uint32_t maxW, uint32_
     return done && sink_flush(sink);
 }
 
+// The file's ICC profile (an extended file's ICCP chunk), for the colour conversion.
+void webp_colour(const uint8_t* data, size_t size) {
+    WebPData wd = {data, size};
+    WebPDemuxer* dmx = WebPDemux(&wd);
+    if (dmx == nullptr) return;
+    WebPChunkIterator ci;
+    if ((WebPDemuxGetI(dmx, WEBP_FF_FORMAT_FLAGS) & ICCP_FLAG) && WebPDemuxGetChunk(dmx, "ICCP", 1, &ci)) {
+        color_from_icc(ci.chunk.bytes, ci.chunk.size);
+        WebPDemuxReleaseChunkIterator(&ci);
+    }
+    WebPDemuxDelete(dmx);
+}
+
 }  // namespace
 
 bool decode_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink, bool headerOnly,
@@ -178,8 +191,66 @@ bool decode_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
         gOutcome.animated = f.has_animation != 0;
         return true;
     }
+    webp_colour(data, size);
     return f.has_animation ? decode_first_frame(data, size, maxW, maxH, sink)
                            : decode_still(data, size, f, maxW, maxH, sink);
+}
+
+// An animated WebP frame by frame (kOpFrames): libwebp's animation decoder composes each frame onto the canvas
+// (blending, disposal) as Android's players show it, and gives its end time.
+bool frames_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink) {
+    webp_colour(data, size);
+    WebPData wd = {data, size};
+    WebPAnimDecoderOptions opt;
+    if (!WebPAnimDecoderOptionsInit(&opt)) return false;
+    opt.color_mode = MODE_rgbA;
+    opt.use_threads = 0;
+    // The canvas size is checked before the decoder allocates it (two canvases of 4 bytes a pixel).
+    WebPDemuxer* dmx = WebPDemux(&wd);
+    if (dmx == nullptr) return false;
+    uint64_t cw = WebPDemuxGetI(dmx, WEBP_FF_CANVAS_WIDTH), ch = WebPDemuxGetI(dmx, WEBP_FF_CANVAS_HEIGHT);
+    WebPDemuxDelete(dmx);
+    if (cw == 0 || ch == 0 || cw > kMaxDimension || ch > kMaxDimension || cw * ch > kWebpFrameMaxPixels ||
+        !fits(cw * ch * 8)) {
+        return false;
+    }
+    struct Closer {
+        WebPAnimDecoder* d;
+        ~Closer() { WebPAnimDecoderDelete(d); }
+    } dec = {WebPAnimDecoderNew(&wd, &opt)};
+    if (dec.d == nullptr) return false;
+    WebPAnimInfo info;
+    if (!WebPAnimDecoderGetInfo(dec.d, &info) || info.canvas_width != cw || info.canvas_height != ch ||
+        info.frame_count == 0) {
+        return false;
+    }
+    uint32_t count = std::min<uint32_t>(info.frame_count, kMaxFrames);
+    FramesOut out = {};
+    if (!frames_begin(&out, static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), count, info.loop_count, maxW,
+                      maxH, sink)) {
+        arena_free(out.row);
+        return false;
+    }
+    // A damaged later frame: the frames from there stay on the last good picture (a damaged first one fails).
+    int previous = 0;
+    uint8_t* last = nullptr;
+    bool broken = false;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t* canvas = nullptr;
+        int timestamp = 0;
+        uint64_t ms = 0;
+        if (!broken && WebPAnimDecoderHasMoreFrames(dec.d) && WebPAnimDecoderGetNext(dec.d, &canvas, &timestamp)) {
+            ms = timestamp > previous ? static_cast<uint64_t>(timestamp - previous) : 0;
+            previous = timestamp;
+            last = canvas;
+        } else {
+            if (last == nullptr) return false;
+            broken = true;
+            canvas = last;
+        }
+        if (!frames_put(&out, canvas, static_cast<size_t>(cw) * 4, frame_millis(ms), true)) return false;
+    }
+    return frames_done(&out);
 }
 
 bool warm_up_webp() {

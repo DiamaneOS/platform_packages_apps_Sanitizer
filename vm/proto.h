@@ -43,6 +43,7 @@ enum Op : uint32_t {
     kOpThumbnail = 3,  // pixels fitting arg0 x arg1, payload width * height * 4 premultiplied RGBA
     kOpMetadata = 4,   // payload: one Meta record
     kOpHook = 5,       // test builds only: arg0 selects a lockdown hook
+    kOpFrames = 6,     // an animation (GIF, WebP): every frame fitting arg0 x arg1, see kMaxFrames
 };
 
 enum Status : int32_t {
@@ -85,6 +86,14 @@ constexpr uint32_t kMaxBufferedBytes = 32u << 20;
 constexpr uint32_t kMaxDimension = 65535;
 constexpr uint32_t kMaxPixels = 8u << 20;
 
+// An animation's frames (kOpFrames): Reply.width x height is every frame's size, Reply.extra the number of frames, at
+// most kMaxFrames, and the payload is the loop count (4 bytes, 0: forever), then per frame its duration in
+// milliseconds (4 bytes, at most kMaxFrameMillis) and its premultiplied RGBA pixels, each frame composed onto the whole
+// canvas as it is shown. The payload is at most kMaxFramesBytes: the worker scales the frames down until they fit.
+constexpr uint32_t kMaxFrames = 1024;
+constexpr uint32_t kMaxFrameMillis = 65535;
+constexpr uint32_t kMaxFramesBytes = 32u << 20;
+
 struct Request {
     uint32_t magic;
     uint32_t op;
@@ -103,9 +112,23 @@ struct Reply {
     uint32_t height;
     uint32_t extra;  // probe: 1 when animated, thumbnail: rotation in degrees
     uint32_t payloadLen;
-    uint32_t reserved;
+    uint32_t colorSpace;  // thumbnail: the pixels' ColorSpace, 0 otherwise
 };
 static_assert(sizeof(Reply) == 32);
+
+// The colour space of a thumbnail's pixels (IDecodeService.COLOR_SPACE_*): the file's, as Android's decode keeps it,
+// or the nearest of the two when the file uses another (vm/color.cpp).
+enum ColorSpace : uint32_t {
+    kColorSrgb = 0,
+    kColorDisplayP3 = 1,
+};
+
+// Ultra HDR: a thumbnail of a JPEG with a gain map carries it after the base pixels: the gain block ("DSG1", width,
+// height, kGainParams floats as Android's Gainmap takes them: ratio min and max, gamma, epsilon SDR and HDR, three
+// channels each, then the display ratios for SDR and HDR), then width * height * 4 bytes of RGBA, alpha always 255.
+// The gain map is at most the base image's size. Reply.payloadLen covers both.
+constexpr int kGainParams = 17;
+constexpr uint32_t kGainBlockBytes = 12 + kGainParams * 4;
 
 struct End {
     uint32_t magic;

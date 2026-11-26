@@ -76,9 +76,32 @@ struct Sink {
 
 bool sink_flush(Sink* s);
 bool sink_put(Sink* s, const uint8_t* p, size_t n);
-// The worker's thumbnail header to the broker: "DSR2", width, height, gRotation.
+// The worker's thumbnail header to the broker: "DSR4", width, height, gRotation, gColorSpace, gGainW, gGainH. With a
+// gain map, the base image's pixels are followed by the gain block (proto.h kGainBlockBytes) and its pixels.
 bool sink_header(Sink* s, uint32_t w, uint32_t h);
+extern uint32_t gGainW, gGainH;
+extern bool gGainPass;  // decoding the gain map itself: no header of its own
+
+// Ultra HDR (gainmap.cpp): a JPEG's gain map, its place in the file, its size and Android's Gainmap parameters
+// (ratio min and max, gamma, epsilon SDR and HDR, three channels each, then the display ratios for SDR and HDR).
+struct Gainmap {
+    const uint8_t* data;
+    size_t size;
+    uint32_t w, h;
+    float params[kGainParams];
+};
+bool gainmap_find(const uint8_t* file, size_t size, Gainmap* g);
+bool gainmap_params_ok(const float* params);
 extern uint32_t gRotation;
+
+// Colour (color.cpp): a decoder hands over the file's profile before its first pixel row, scaler_push converts each
+// row, and the header carries the result's colour space (kColorSrgb or kColorDisplayP3).
+extern uint32_t gColorSpace;
+void color_reset();                                       // sRGB, nothing converted: each worker starts here
+void color_from_icc(const uint8_t* icc, size_t len);      // an ICC profile from the file (copied)
+void color_from_cicp(uint32_t primaries, uint32_t transfer);  // HEIF and AVIF colr nclx values
+void color_apply(uint8_t* row, uint32_t w, bool premultiplied);
+void color_warm_up();                                     // in the broker, before any fork
 // The image is mirrored left to right before its turn (EXIF 2, 4, 5, 7, HEIF imir): scaler_push reverses each row.
 extern bool gFlip;
 
@@ -103,6 +126,26 @@ bool scaler_init(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, 
 void scaler_free(Scaler* s);
 bool scaler_push(Scaler* s, uint8_t* row);
 bool scaler_done(const Scaler* s);
+
+// Animations (kOpFrames): a decoder calls frames_begin once with its canvas size, frame count and loop count, then
+// frames_put once per frame with the whole composed canvas as it is shown (straight RGBA unless premultiplied), which
+// is left unchanged. Every frame goes out at the same size, fitted into the box and scaled down further until all
+// frames fit kMaxFramesBytes.
+struct FramesOut {
+    uint32_t cw, ch, ow, oh, count, sent;
+    uint8_t* row;
+    Sink* sink;
+};
+bool frames_begin(FramesOut* f, uint32_t cw, uint32_t ch, uint32_t count, uint32_t loops, uint32_t maxW,
+                  uint32_t maxH, Sink* sink);
+bool frames_put(FramesOut* f, const uint8_t* canvas, size_t stride, uint32_t durationMs, bool premultiplied);
+bool frames_done(FramesOut* f);  // every frame sent, the output flushed, the row freed
+// A frame's duration as Android's players show it: a delay under 20 ms (often 0) plays as 100 ms.
+uint32_t frame_millis(uint64_t ms);
+
+using FramesFn = bool (*)(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink);
+bool frames_gif(const uint8_t*, size_t, uint32_t, uint32_t, Sink*);   // fmt_wuffs.cpp
+bool frames_webp(const uint8_t*, size_t, uint32_t, uint32_t, Sink*);  // fmt_webp.cpp
 
 // Fits the image into the box, sends the header and sets up the scaler: the common start of every decoder's pixels.
 bool start_output(Scaler* s, uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, Sink* sink);

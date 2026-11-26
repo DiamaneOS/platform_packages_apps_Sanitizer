@@ -285,11 +285,18 @@ uint32_t le32(const uint8_t* b) {
 uint32_t gRotation = 0;
 bool gFlip = false;
 
+uint32_t gGainW = 0, gGainH = 0;
+bool gGainPass = false;
+
 bool sink_header(Sink* s, uint32_t w, uint32_t h) {
-    uint8_t hdr[16] = {'D', 'S', 'R', '2'};
+    if (gGainPass) return true;  // the gain block, sent before the gain map, is its header
+    uint8_t hdr[28] = {'D', 'S', 'R', '4'};
     put_le32(hdr + 4, w);
     put_le32(hdr + 8, h);
     put_le32(hdr + 12, gRotation);
+    put_le32(hdr + 16, gColorSpace);
+    put_le32(hdr + 20, gGainW);
+    put_le32(hdr + 24, gGainH);
     return sink_put(s, hdr, sizeof(hdr)) && sink_flush(s);
 }
 
@@ -362,6 +369,7 @@ bool scaler_emit(Scaler* s) {
 
 bool scaler_push(Scaler* s, uint8_t* row) {
     if (s->y >= s->ih) return false;
+    color_apply(row, s->iw, s->premultiplied);
     if (gFlip) {
         uint32_t* px = reinterpret_cast<uint32_t*>(row);
         std::reverse(px, px + s->iw);
@@ -401,6 +409,66 @@ bool scaler_push(Scaler* s, uint8_t* row) {
 
 bool scaler_done(const Scaler* s) {
     return s->y == s->ih && s->p == s->oh;
+}
+
+uint32_t frame_millis(uint64_t ms) {
+    return ms < 20 ? 100 : static_cast<uint32_t>(std::min<uint64_t>(ms, kMaxFrameMillis));
+}
+
+bool frames_begin(FramesOut* f, uint32_t cw, uint32_t ch, uint32_t count, uint32_t loops, uint32_t maxW,
+                  uint32_t maxH, Sink* sink) {
+    *f = {cw, ch, 0, 0, count, 0, nullptr, sink};
+    if (cw == 0 || ch == 0 || count == 0 || count > kMaxFrames) return false;
+    fit_box(cw, ch, maxW, maxH, &f->ow, &f->oh);
+    // All frames within kMaxFramesBytes: the loop count, then per frame its duration and its pixels.
+    uint64_t perFrame = (kMaxFramesBytes - 4) / count - 4;
+    while (static_cast<uint64_t>(f->ow) * f->oh * 4 > perFrame && (f->ow > 1 || f->oh > 1)) {
+        double s = std::sqrt(static_cast<double>(perFrame) / (static_cast<double>(f->ow) * f->oh * 4));
+        uint32_t w = std::max<uint32_t>(1, static_cast<uint32_t>(f->ow * s));
+        uint32_t h = std::max<uint32_t>(1, static_cast<uint32_t>(f->oh * s));
+        if (w == f->ow && h == f->oh) {
+            w = std::max<uint32_t>(1, w - 1);
+            h = std::max<uint32_t>(1, h - 1);
+        }
+        f->ow = w;
+        f->oh = h;
+    }
+    if (static_cast<uint64_t>(f->ow) * f->oh * 4 > perFrame) return false;
+    f->row = static_cast<uint8_t*>(arena_alloc(static_cast<size_t>(cw) * 4));
+    if (f->row == nullptr) return false;
+    uint8_t hdr[24] = {'D', 'S', 'F', '1'};
+    put_le32(hdr + 4, f->ow);
+    put_le32(hdr + 8, f->oh);
+    put_le32(hdr + 12, count);
+    put_le32(hdr + 16, std::min<uint32_t>(loops, 65535));
+    put_le32(hdr + 20, gColorSpace);
+    return sink_put(sink, hdr, sizeof(hdr)) && sink_flush(sink);
+}
+
+bool frames_put(FramesOut* f, const uint8_t* canvas, size_t stride, uint32_t durationMs, bool premultiplied) {
+    if (f->sent >= f->count) return false;
+    uint8_t d[4];
+    put_le32(d, std::min(durationMs, kMaxFrameMillis));
+    if (!sink_put(f->sink, d, sizeof(d))) return false;
+    Scaler s = {};
+    if (!scaler_init(&s, f->cw, f->ch, f->ow, f->oh, f->sink)) return false;
+    s.premultiplied = premultiplied;
+    bool ok = true;
+    for (uint32_t y = 0; y < f->ch && ok; y++) {
+        // The scaler changes its rows (colour, premultiplication), and the canvas carries on to the next frame.
+        memcpy(f->row, canvas + stride * y, static_cast<size_t>(f->cw) * 4);
+        ok = scaler_push(&s, f->row);
+    }
+    ok = ok && scaler_done(&s);
+    scaler_free(&s);
+    f->sent++;
+    return ok;
+}
+
+bool frames_done(FramesOut* f) {
+    arena_free(f->row);
+    f->row = nullptr;
+    return f->sent == f->count && sink_flush(f->sink);
 }
 
 bool start_output(Scaler* s, uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, Sink* sink) {
@@ -546,6 +614,11 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
     if (!(color & PNG_COLOR_MASK_ALPHA) && !png_get_valid(png, info, PNG_INFO_tRNS)) {
         png_set_filler(png, 0xff, PNG_FILLER_AFTER);
     }
+    png_charp iccName = nullptr;
+    png_bytep icc = nullptr;
+    png_uint_32 iccLen = 0;
+    int iccType = 0;
+    if (png_get_iCCP(png, info, &iccName, &iccType, &icc, &iccLen) == PNG_INFO_iCCP) color_from_icc(icc, iccLen);
     int passes = png_set_interlace_handling(png);
     png_read_update_info(png, info);
     if (png_get_rowbytes(png, info) != static_cast<size_t>(w) * 4) png_error(png, "format");
@@ -649,6 +722,60 @@ void jstream_term(j_decompress_ptr) {}
 constexpr size_t kJpegSlack = 4u << 20;
 
 bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool headerOnly, uint32_t* outW,
+                     uint32_t* outH);
+
+// The gain block, then the gain map itself through the same JPEG path at its box, never colour-converted (it holds
+// ratios, not colours) and with no header of its own.
+bool emit_gain(const Gainmap& g, uint32_t boxW, uint32_t boxH, Sink* sink) {
+    uint8_t blk[kGainBlockBytes] = {'D', 'S', 'G', '1'};
+    put_le32(blk + 4, gGainW);
+    put_le32(blk + 8, gGainH);
+    memcpy(blk + 12, g.params, sizeof(g.params));  // little-endian floats, as the host reads them
+    if (!sink_put(sink, blk, sizeof(blk))) return false;
+    color_reset();
+    gGainPass = true;
+    Src gs = {g.data, g.size, 0, -1, 0};
+    uint32_t w = 0, h = 0;
+    bool ok = decode_jpeg_src(&gs, boxW, boxH, sink, false, &w, &h);
+    gGainPass = false;
+    return ok;
+}
+
+// Whether libjpeg takes the gain map, asked before the base image's header promises it: its header (the size the MPF
+// search read, 8 bits, grey or colour, no CMYK) and the start of its decode (tables, every scan of a progressive one
+// within room bytes). The gain pass then meets no error that ends a decode, so a gain map libjpeg refuses leaves the
+// photo SDR, as on Android, instead of failing it.
+bool gain_ready(const Gainmap& g, size_t room) {
+    jpeg_decompress_struct cinfo;
+    JpegError err;
+    jpeg_progress_mgr progress = {};
+    cinfo.err = jpeg_std_error(&err.mgr);
+    err.mgr.error_exit = jpeg_fail;
+    err.mgr.emit_message = jpeg_quiet;
+    err.mgr.output_message = jpeg_quiet_output;
+    if (_setjmp(err.jump)) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    jpeg_create_decompress(&cinfo);
+    progress.progress_monitor = jpeg_progress;
+    cinfo.progress = &progress;
+    jpeg_mem_src(&cinfo, g.data, g.size);
+    bool ok = jpeg_read_header(&cinfo, TRUE) == JPEG_HEADER_OK && cinfo.image_width == g.w &&
+              cinfo.image_height == g.h && cinfo.data_precision == 8 &&
+              (cinfo.jpeg_color_space == JCS_GRAYSCALE || cinfo.jpeg_color_space == JCS_YCbCr ||
+               cinfo.jpeg_color_space == JCS_RGB);
+    if (ok) {
+        cinfo.scale_num = 1;
+        cinfo.scale_denom = 8;
+        cinfo.mem->max_memory_to_use = static_cast<long>(room);
+        ok = jpeg_start_decompress(&cinfo);
+    }
+    jpeg_destroy_decompress(&cinfo);
+    return ok;
+}
+
+bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool headerOnly, uint32_t* outW,
                      uint32_t* outH) {
     jpeg_decompress_struct cinfo;
     JpegError err;
@@ -680,6 +807,7 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
         stream.pub.term_source = jstream_term;
         cinfo.src = &stream.pub;
     }
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 2, 0xFFFF);  // the ICC profile's markers
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK || cinfo.image_width == 0 || cinfo.image_height == 0 ||
         cinfo.image_width > kMaxDimension || cinfo.image_height > kMaxDimension) {
         jpeg_destroy_decompress(&cinfo);
@@ -695,6 +823,14 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
         gOutcome.unsupported = true;
         jpeg_destroy_decompress(&cinfo);
         return false;
+    }
+    if (!gGainPass && cinfo.jpeg_color_space != JCS_CMYK && cinfo.jpeg_color_space != JCS_YCCK) {
+        JOCTET* icc = nullptr;
+        unsigned int iccLen = 0;
+        if (jpeg_read_icc_profile(&cinfo, &icc, &iccLen)) {
+            color_from_icc(icc, iccLen);
+            free(icc);
+        }
     }
     uint32_t ow, oh;
     fit_box(cinfo.image_width, cinfo.image_height, maxW, maxH, &ow, &oh);
@@ -748,6 +884,17 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
         room = arena_left();
     }
     cinfo.mem->max_memory_to_use = static_cast<long>(room);
+    // Ultra HDR: a gain map in a JPEG held whole, decoded after the base image at the same scale.
+    Gainmap gain = {};
+    uint32_t gainBoxW = 0, gainBoxH = 0;
+    if (!gGainPass) gGainW = gGainH = 0;
+    if (!gGainPass && in->fd < 0 && !cmyk && gainmap_find(in->pre, in->preLen, &gain) && gain_ready(gain, room)) {
+        double sx = static_cast<double>(ow) / cinfo.image_width, sy = static_cast<double>(oh) / cinfo.image_height;
+        gainBoxW = std::max<uint32_t>(1, static_cast<uint32_t>(gain.w * sx + 0.5));
+        gainBoxH = std::max<uint32_t>(1, static_cast<uint32_t>(gain.h * sy + 0.5));
+        fit_box(gain.w, gain.h, gainBoxW, gainBoxH, &gGainW, &gGainH);
+        if (gGainW > ow || gGainH > oh) gGainW = gGainH = 0;
+    }
     jpeg_start_decompress(&cinfo);
     if (!scaler_init(&scaler, cinfo.output_width, cinfo.output_height, ow, oh, sink) || !sink_header(sink, ow, oh)) {
         jpeg_destroy_decompress(&cinfo);
@@ -786,6 +933,7 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
     bool done = scaler_done(&scaler);
     scaler_free(&scaler);
     jpeg_destroy_decompress(&cinfo);
+    if (done && !gGainPass && gGainW != 0) done = emit_gain(gain, gainBoxW, gainBoxH, sink);
     return done && sink_flush(sink);
 }
 
@@ -999,6 +1147,7 @@ bool warm_up() {
     bool ok = decode_png(kWarmupPng, sizeof(kWarmupPng), 5, 3, &sink, false, &w, &h);
     ok &= decode_jpeg(kWarmupJpeg, sizeof(kWarmupJpeg), 5, 3, &sink, false, &w, &h);
     free(sink.buf);
+    color_warm_up();
     return ok && warm_up_webp() && warm_up_heif();
 }
 
@@ -1205,6 +1354,7 @@ constexpr size_t kPrefixBytes = 1u << 20;
 
 [[noreturn]] void worker_main(const Request& rq, uint32_t format, const uint8_t* data, size_t size, int out,
                               int in) {
+    color_reset();  // nothing of the warm-up's colour set-up carries over
 #ifdef DECODER_TEST_HOOKS
     if (rq.op == kOpHook && rq.arg0 == kHookScan) {
         if (out != 0 && dup2(out, 0) != 0) worker_exit(kExitLockdown);
@@ -1299,6 +1449,15 @@ constexpr size_t kPrefixBytes = 1u << 20;
         read_metadata(data, size, format, m);
         if (!decode(0, 0, true, &m->width, &m->height)) worker_exit(failed());
         worker_exit(write_all(0, m, sizeof(*m)) ? kExitOk : kExitDecodeFailed);
+    }
+    if (rq.op == kOpFrames) {
+        // An animation, frame by frame: GIF and WebP, as Android's pickers play them. Never turned or mirrored.
+        FramesFn fn = format == kFormatGif ? frames_gif : format == kFormatWebp ? frames_webp : nullptr;
+        if (fn == nullptr) {
+            gOutcome.unsupported = true;
+            worker_exit(failed());
+        }
+        worker_exit(fn(data, size, rq.arg0, rq.arg1, &sink) ? kExitOk : failed());
     }
     // Thumbnail: the rotation and the mirror come from the file's orientation (EXIF, or HEIF's irot and imir), read
     // first.
@@ -1722,8 +1881,9 @@ bool start_worker(const Request& rq, uint32_t format, int input, uint32_t len, b
     return true;
 }
 
-bool send_reply(int c, int32_t status, uint32_t format, uint32_t w, uint32_t h, uint32_t extra, uint32_t len) {
-    Reply r = {kReplyMagic, status, format, w, h, extra, len, 0};
+bool send_reply(int c, int32_t status, uint32_t format, uint32_t w, uint32_t h, uint32_t extra, uint32_t len,
+                uint32_t colorSpace = kColorSrgb) {
+    Reply r = {kReplyMagic, status, format, w, h, extra, len, colorSpace};
     return write_all(c, &r, sizeof(r));
 }
 
@@ -1735,6 +1895,13 @@ bool send_end(int c, int32_t status) {
 // A failure before anything was sent: a reply without payload and its trailer.
 bool send_failure(int c, int32_t status) {
     return send_reply(c, status, kFormatUnknown, 0, 0, 0, 0) && send_end(c, status);
+}
+
+bool opaque(const uint8_t* p, size_t n) {
+    for (size_t i = 3; i < n; i += 4) {
+        if (p[i] != 255) return false;
+    }
+    return true;
 }
 
 bool premultiplied(const uint8_t* p, size_t n) {
@@ -1775,6 +1942,80 @@ bool retry_busy(Ended e, const Request& rq, uint32_t format, Worker* w) {
     return start_worker(rq, format, gRetryInput, rq.inputLen, false, w);
 }
 
+// An animation's frames (kOpFrames): the worker's header, checked, then the loop count, and per frame its duration
+// and its pixels, every one checked as it passes. A worker that fails or breaks a rule part way gets the rest of the
+// promised length as zeros and the trailer's verdict, as for a thumbnail.
+bool serve_frames(int c, const Request& rq, uint32_t format, Worker* w) {
+    uint8_t hdr[24];
+    ssize_t n = worker_read(w, hdr, sizeof(hdr), w->deadline, kIdleMs);
+    if (n != static_cast<ssize_t>(sizeof(hdr))) {
+        Ended e = end_worker(w, true);
+        if (retry_busy(e, rq, format, w)) return serve_worker(c, rq, format, false, w);
+        return send_failure(c, status_of(e));
+    }
+    uint32_t fw = le32(hdr + 4), fh = le32(hdr + 8), count = le32(hdr + 12), loops = le32(hdr + 16);
+    uint32_t cs = le32(hdr + 20);
+    uint64_t frame = static_cast<uint64_t>(fw) * fh * 4;
+    uint64_t total = 4 + static_cast<uint64_t>(count) * (4 + frame);
+    if (memcmp(hdr, "DSF1", 4) != 0 || fw == 0 || fh == 0 || fw > rq.arg0 || fh > rq.arg1 || count == 0 ||
+        count > kMaxFrames || loops > 65535 || (cs != kColorSrgb && cs != kColorDisplayP3) ||
+        total > kMaxFramesBytes) {
+        end_worker(w, true);
+        return send_failure(c, kInvalid);
+    }
+    uint8_t loopBytes[4];
+    put_le32(loopBytes, loops);
+    if (!send_reply(c, kOk, format, fw, fh, count, static_cast<uint32_t>(total), cs) ||
+        !write_all(c, loopBytes, sizeof(loopBytes))) {
+        end_worker(w, true);
+        return false;
+    }
+    uint64_t left = total - 4;
+    auto fail = [&](int32_t verdict) {
+        wipe(gStripe, sizeof(gStripe));
+        while (left > 0) {
+            size_t k = static_cast<size_t>(std::min<uint64_t>(sizeof(gStripe), left));
+            if (!write_all(c, gStripe, k)) return false;
+            left -= k;
+        }
+        return send_end(c, verdict);
+    };
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t d[4];
+        ssize_t got = worker_read(w, d, sizeof(d), w->deadline, kIdleMs);
+        if (got != static_cast<ssize_t>(sizeof(d)) || le32(d) > kMaxFrameMillis) {
+            bool bad = got == static_cast<ssize_t>(sizeof(d));
+            Ended e = end_worker(w, true);
+            return fail(bad ? kInvalid : late_status(e));
+        }
+        if (!write_all(c, d, sizeof(d))) {
+            end_worker(w, true);
+            return false;
+        }
+        left -= sizeof(d);
+        uint64_t px = frame;
+        while (px > 0) {
+            size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(gStripe), px));
+            got = worker_read(w, gStripe, want, w->deadline, kIdleMs);
+            if (got != static_cast<ssize_t>(want) || !premultiplied(gStripe, want)) {
+                bool bad = got == static_cast<ssize_t>(want);
+                Ended e = end_worker(w, true);
+                return fail(bad ? kInvalid : late_status(e));
+            }
+            if (!write_all(c, gStripe, want)) {
+                end_worker(w, true);
+                return false;
+            }
+            px -= want;
+            left -= want;
+        }
+    }
+    uint8_t extra;
+    ssize_t more = worker_read(w, &extra, 1, w->deadline, kIdleMs);
+    Ended e = end_worker(w, more != 0);
+    return send_end(c, more != 0 ? kInvalid : e == Ended::kClean ? kOk : late_status(e));
+}
+
 // The worker's answer to the host. Returns false when the connection must end.
 bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* w) {
     if (rq.op == kOpProbe) {
@@ -1811,10 +2052,13 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         return sent;
     }
 
+    if (rq.op == kOpFrames) return serve_frames(c, rq, format, w);
+
     // Thumbnail (and the test hooks, which answer as a 1x1 or 2x1 thumbnail): header, exact pixels, trailer.
-    uint8_t hdr[16];
+    uint8_t hdr[28];
     ssize_t n = worker_read(w, hdr, sizeof(hdr), w->deadline, kIdleMs);
-    uint32_t tw = le32(hdr + 4), th = le32(hdr + 8), rot = le32(hdr + 12);
+    uint32_t tw = le32(hdr + 4), th = le32(hdr + 8), rot = le32(hdr + 12), cs = le32(hdr + 16);
+    uint32_t gw = le32(hdr + 20), gh = le32(hdr + 24);
     bool turned = rot == 90 || rot == 270;
     bool box = hook || (turned ? (tw <= rq.arg1 && th <= rq.arg0) : (tw <= rq.arg0 && th <= rq.arg1));
     if (n != static_cast<ssize_t>(sizeof(hdr))) {
@@ -1822,24 +2066,59 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         if (retry_busy(e, rq, format, w)) return serve_worker(c, rq, format, hook, w);
         return send_failure(c, status_of(e));
     }
-    if (memcmp(hdr, "DSR2", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > kMaxPixels || !box ||
-        (rot != 0 && rot != 180 && !turned)) {
+    if (memcmp(hdr, "DSR4", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > kMaxPixels || !box ||
+        (rot != 0 && rot != 180 && !turned) || (cs != kColorSrgb && cs != kColorDisplayP3) ||
+        (gw == 0) != (gh == 0) || gw > tw || gh > th || (hook && gw != 0)) {
         end_worker(w, true);
         return send_failure(c, kInvalid);
     }
-    uint64_t left = static_cast<uint64_t>(tw) * th * 4;
-    if (!send_reply(c, kOk, format, tw, th, rot, static_cast<uint32_t>(left))) {
+    uint64_t base = static_cast<uint64_t>(tw) * th * 4;
+    uint64_t gainPixels = static_cast<uint64_t>(gw) * gh * 4;
+    uint64_t left = base + (gw != 0 ? kGainBlockBytes + gainPixels : 0);
+    if (!send_reply(c, kOk, format, tw, th, rot, static_cast<uint32_t>(left), cs)) {
         end_worker(w, true);
         return false;
     }
     int32_t verdict = kOk;
+    // The base image's pixels, then (Ultra HDR) the gain block and the gain map, each checked as it passes: the base
+    // premultiplied, the block's size and parameters, the gain map opaque.
+    uint64_t sent = 0;
     while (left > 0) {
-        size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(gStripe), left));
+        bool inGain = sent >= base;
+        if (inGain && sent == base) {
+            uint8_t blk[kGainBlockBytes];
+            ssize_t got = worker_read(w, blk, sizeof(blk), w->deadline, kIdleMs);
+            float params[kGainParams];
+            memcpy(params, blk + 12, sizeof(params));
+            bool good = got == static_cast<ssize_t>(sizeof(blk)) && memcmp(blk, "DSG1", 4) == 0 &&
+                        le32(blk + 4) == gw && le32(blk + 8) == gh && decoder::gainmap_params_ok(params);
+            if (!good) {
+                bool bad = got == static_cast<ssize_t>(sizeof(blk));
+                Ended e = end_worker(w, true);
+                verdict = bad ? kInvalid : late_status(e);
+                wipe(gStripe, sizeof(gStripe));
+                while (left > 0) {
+                    size_t k = static_cast<size_t>(std::min<uint64_t>(sizeof(gStripe), left));
+                    if (!write_all(c, gStripe, k)) return false;
+                    left -= k;
+                }
+                return send_end(c, verdict);
+            }
+            if (!write_all(c, blk, sizeof(blk))) {
+                end_worker(w, true);
+                return false;
+            }
+            left -= sizeof(blk);
+            sent += sizeof(blk);
+            continue;
+        }
+        uint64_t phaseLeft = inGain ? left : base - sent;
+        size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(gStripe), phaseLeft));
         ssize_t got = worker_read(w, gStripe, want, w->deadline, kIdleMs);
         // A worker that stops early, or sends a colour above alpha (only a compromised one does), ends here. The
         // promised length is kept with zeros and the trailer carries the verdict, so Android tells a bad file or a
         // failed worker from a broken link.
-        if (got != static_cast<ssize_t>(want) || !premultiplied(gStripe, want)) {
+        if (got != static_cast<ssize_t>(want) || !(inGain ? opaque(gStripe, want) : premultiplied(gStripe, want))) {
             bool bad = got == static_cast<ssize_t>(want);
             Ended e = end_worker(w, true);
             verdict = bad ? kInvalid : late_status(e);
@@ -1856,6 +2135,7 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
             return false;
         }
         left -= want;
+        sent += want;
     }
     // All pixels are here. The worker must now end, cleanly and with nothing more to say.
     uint8_t extra;
@@ -1899,7 +2179,10 @@ bool serve_one(int c) {
 #else
     bool hook = false;
 #endif
-    if (rq.op != kOpPing && rq.op != kOpProbe && rq.op != kOpThumbnail && rq.op != kOpMetadata && !hook) return false;
+    if (rq.op != kOpPing && rq.op != kOpProbe && rq.op != kOpThumbnail && rq.op != kOpMetadata &&
+        rq.op != kOpFrames && !hook) {
+        return false;
+    }
     // A JPEG or PNG thumbnail of a file larger than kMaxBufferedBytes streams: the file goes to the worker as it
     // arrives and is never held whole. Everything else is read into a memory file first, at most kMaxBufferedBytes,
     // so its metadata is read from the whole file.
@@ -1908,13 +2191,13 @@ bool serve_one(int c) {
     int32_t refuse = -1;
     if (rq.op == kOpPing) {
         refuse = kOk;
-    } else if (gSmallLane && (streamed || rq.inputLen > kSmallInputBytes)) {
+    } else if (gSmallLane && (streamed || rq.inputLen > kSmallInputBytes || rq.op == kOpFrames)) {
         refuse = kBigLane;
     } else if (!hook && format == kFormatUnknown) {
         refuse = kUnsupported;
     } else if (!streamed && rq.inputLen > kMaxBufferedBytes) {
         refuse = kInvalid;
-    } else if (rq.op == kOpThumbnail &&
+    } else if ((rq.op == kOpThumbnail || rq.op == kOpFrames) &&
                (rq.arg0 == 0 || rq.arg1 == 0 || rq.arg0 > kMaxDimension || rq.arg1 > kMaxDimension)) {
         refuse = kInvalid;
     }

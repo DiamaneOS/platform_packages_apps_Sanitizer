@@ -48,6 +48,14 @@ final class GuestLink implements Closeable {
     static final int META_MAGIC = 0x31304d44; // "DM01"
 
     static final int OP_PING = 1;
+    static final int OP_FRAMES = 6; // an animation: every frame, its duration and the loop count (vm/proto.h)
+    static final int MAX_FRAMES = 1024;
+    static final int MAX_FRAME_MILLIS = 65535;
+    static final int MAX_FRAMES_BYTES = 32 << 20;
+    // Ultra HDR (vm/proto.h kGainBlockBytes): "DSG1", width, height, then GAIN_PARAMS little-endian floats.
+    static final int GAIN_PARAMS = 17;
+    static final int GAIN_BLOCK_BYTES = 12 + GAIN_PARAMS * 4;
+    static final int GAIN_MAGIC = 0x31475344; // "DSG1"
     static final int OP_PROBE = 2;
     static final int OP_THUMBNAIL = 3;
     static final int OP_METADATA = 4;
@@ -63,6 +71,9 @@ final class GuestLink implements Closeable {
     // Small lane only: the file is too large for that lane. Not a verdict: the request goes to the big lane.
     static final int BIG_LANE = 6;
     static final int MAX_VM_CPUS = 1024; // a ping's CPU count above this breaks the contract
+    // A thumbnail's colour space (vm/proto.h ColorSpace, IDecodeService.COLOR_SPACE_*).
+    static final int COLOR_SRGB = 0;
+    static final int COLOR_DISPLAY_P3 = 1;
 
     // The contract's FORMAT_* values (IDecodeService), all of which the VM reads.
     static final int FORMAT_JPEG = 1;
@@ -164,6 +175,12 @@ final class GuestLink implements Closeable {
         int width;
         int height;
         int extra; // probe: animated, thumbnail: rotation
+        int colorSpace; // thumbnail and frames: COLOR_SRGB or COLOR_DISPLAY_P3 (vm/proto.h ColorSpace)
+        int loops; // frames: how often the animation plays, 0 forever
+        int gainWidth, gainHeight; // thumbnail: an Ultra HDR gain map's size, 0 when there is none
+        float[] gainParams; // its GAIN_PARAMS values (Android's Gainmap: ratios, gamma, epsilons, display ratios)
+        byte[] gainPixels; // its RGBA pixels, alpha 255
+        int[] durations; // frames: each frame's time in milliseconds, pixels holds the frames one after another
         byte[] pixels; // thumbnail
         Meta meta; // metadata
         long reserved; // budget taken for the pixels, given back by whoever ran the call
@@ -173,6 +190,7 @@ final class GuestLink implements Closeable {
         @Override
         public String toString() {
             return "Answer{status " + status + ", format " + format + ", " + width + "x" + height + ", extra " + extra
+                    + (colorSpace != COLOR_SRGB ? ", colour space " + colorSpace : "")
                     + (pixels != null ? ", " + pixels.length + " pixel bytes" : "") + (meta != null ? ", metadata" : "")
                     + (noBudget ? ", no budget" : "") + "}";
         }
@@ -268,6 +286,11 @@ final class GuestLink implements Closeable {
         return call(op, arg0, arg1, src, deadlineMillis, true);
     }
 
+    /** An animation's frames, each fitting maxWidth x maxHeight (GIF and WebP). */
+    Answer frames(byte[] file, int len, int maxWidth, int maxHeight, long deadlineMillis) throws IOException {
+        return call(OP_FRAMES, maxWidth, maxHeight, file, len, 0, deadlineMillis);
+    }
+
     /** Test builds only: the VM's test image answers with a 1x1 or 2x1 thumbnail or fails, see vm/decoder_vm.cpp. */
     Answer hook(int hook, long deadlineMillis) throws IOException {
         return call(OP_HOOK, hook, 0, null, 0, 0, deadlineMillis);
@@ -331,8 +354,11 @@ final class GuestLink implements Closeable {
             a.height = h.getInt();
             a.extra = h.getInt();
             int payload = h.getInt();
-            int reserved = h.getInt();
-            check(magic == REPLY_MAGIC && reserved == 0, "reply header");
+            a.colorSpace = h.getInt();
+            check(magic == REPLY_MAGIC, "reply header");
+            // Only a thumbnail's pixels have a colour space other than sRGB.
+            check(a.colorSpace == COLOR_SRGB || (a.colorSpace == COLOR_DISPLAY_P3 && a.status == OK
+                    && (op == OP_THUMBNAIL || op == OP_HOOK || op == OP_FRAMES)), "colour space");
             if (mOnReply != null) {
                 Runnable r = mOnReply;
                 mOnReply = null;
@@ -372,7 +398,11 @@ final class GuestLink implements Closeable {
                         check(a.width >= 1 && a.width <= 2 && a.height == 1, "hook size");
                     }
                     check((long) a.width * a.height <= MAX_PIXELS, "pixels");
-                    check((long) payload == (long) a.width * a.height * 4, "pixel length");
+                    int baseBytes = a.width * a.height * 4;
+                    // The base pixels, or (Ultra HDR, thumbnails only) the base pixels, the gain block and the gain
+                    // map, whose length the block gives and is checked below.
+                    check(payload == baseBytes || (op == OP_THUMBNAIL && payload > baseBytes + GAIN_BLOCK_BYTES),
+                            "pixel length");
                     if (mBudget != null && !mBudget.reserve(mLane, payload)) {
                         // No memory for these pixels now: read past them, keep the link, answer "try later".
                         drain(payload, deadline);
@@ -386,7 +416,21 @@ final class GuestLink implements Closeable {
                     // From here the reservation is given back on every way out (held), unless the answer with its
                     // pixels is handed over: then the caller gives it back when done (a.reserved).
                     held = mBudget != null ? payload : 0;
-                    byte[] pixels = readExact(payload, deadline).array();
+                    byte[] pixels = readExact(baseBytes, deadline).array();
+                    if (payload != baseBytes) {
+                        ByteBuffer g = readExact(GAIN_BLOCK_BYTES, deadline);
+                        check(g.getInt() == GAIN_MAGIC, "gain block");
+                        a.gainWidth = g.getInt();
+                        a.gainHeight = g.getInt();
+                        check(a.gainWidth >= 1 && a.gainHeight >= 1 && a.gainWidth <= a.width
+                                && a.gainHeight <= a.height, "gain map size");
+                        check((long) payload == (long) baseBytes + GAIN_BLOCK_BYTES
+                                + (long) a.gainWidth * a.gainHeight * 4, "gain map length");
+                        a.gainParams = new float[GAIN_PARAMS];
+                        for (int i = 0; i < GAIN_PARAMS; i++) a.gainParams[i] = g.getFloat();
+                        check(gainParamsOk(a.gainParams), "gain map parameters");
+                        a.gainPixels = readExact(a.gainWidth * a.gainHeight * 4, deadline).array();
+                    }
                     // A worker that failed after its header: the VM kept the length with zeros and its trailer says
                     // INVALID (the file), INTERNAL (the worker died), BUSY (not the file) or, from the small lane,
                     // BIG_LANE. A clean answer, not a broken link. Never UNSUPPORTED after pixels.
@@ -400,10 +444,60 @@ final class GuestLink implements Closeable {
                     }
                     check(endStatus == OK, "end status " + endStatus);
                     checkPremultiplied(pixels);
+                    if (a.gainPixels != null) {
+                        for (int i = 3; i < a.gainPixels.length; i += 4) {
+                            check(a.gainPixels[i] == (byte) 255, "gain alpha");
+                        }
+                    }
                     a.pixels = pixels;
                     a.reserved = held;
                     held = 0;
                     return a;
+                case OP_FRAMES: {
+                    check(a.format == FORMAT_GIF || a.format == FORMAT_WEBP, "frames format");
+                    checkSize(a.width, a.height, arg0, arg1);
+                    int count = a.extra;
+                    long frame = (long) a.width * a.height * 4;
+                    long total = 4 + count * (4 + frame);
+                    check(count >= 1 && count <= MAX_FRAMES && total <= MAX_FRAMES_BYTES && payload == total,
+                            "frames length");
+                    if (mBudget != null && !mBudget.reserve(mLane, payload)) {
+                        drain(payload, deadline);
+                        ByteBuffer frameSkipped = readExact(END_BYTES, deadline);
+                        check(frameSkipped.getInt() == END_MAGIC, "end");
+                        Answer noRoom = new Answer();
+                        noRoom.status = INTERNAL;
+                        noRoom.noBudget = true;
+                        return noRoom;
+                    }
+                    held = mBudget != null ? payload : 0;
+                    // Straight into the frames: the pixels are held once, never twice.
+                    int loops = readExact(4, deadline).getInt();
+                    int[] durations = new int[count];
+                    byte[] framePixels = new byte[(int) (count * frame)];
+                    for (int i = 0; i < count; i++) {
+                        durations[i] = readExact(4, deadline).getInt();
+                        readInto(framePixels, (int) (i * frame), (int) frame, deadline);
+                    }
+                    ByteBuffer fe = readExact(END_BYTES, deadline);
+                    check(fe.getInt() == END_MAGIC, "end");
+                    int frameEnd = fe.getInt();
+                    if (frameEnd == INVALID || frameEnd == INTERNAL || frameEnd == BUSY || frameEnd == BIG_LANE) {
+                        Answer failed = new Answer();
+                        failed.status = frameEnd;
+                        return failed;
+                    }
+                    check(frameEnd == OK, "end status " + frameEnd);
+                    check(loops >= 0 && loops <= 65535, "loops");
+                    for (int d : durations) check(d >= 0 && d <= MAX_FRAME_MILLIS, "frame duration");
+                    checkPremultiplied(framePixels);
+                    a.loops = loops;
+                    a.durations = durations;
+                    a.pixels = framePixels;
+                    a.reserved = held;
+                    held = 0;
+                    return a;
+                }
                 case OP_METADATA:
                     checkFormat(a.format);
                     checkSize(a.width, a.height, MAX_DIMENSION, MAX_DIMENSION);
@@ -448,6 +542,16 @@ final class GuestLink implements Closeable {
         check(endStatus == status, "end status " + endStatus);
     }
 
+    private void readInto(byte[] b, int off, int n, long deadline) throws IOException {
+        int got = 0;
+        while (got < n) {
+            int k = mChannel.read(b, off + got, n - got, deadline);
+            if (k <= 0) throw new ProtocolException("stream ended after " + got + " of " + n);
+            got += k;
+            mReplied = true;
+        }
+    }
+
     private ByteBuffer readExact(int n, long deadline) throws IOException {
         byte[] b = new byte[n];
         int got = 0;
@@ -458,6 +562,19 @@ final class GuestLink implements Closeable {
             mReplied = true;
         }
         return ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    /** As the VM's gainmap_params_ok: finite, ratios within 2^-16 to 2^16, gamma above 0 up to 16, epsilons 0 to 1. */
+    static boolean gainParamsOk(float[] p) {
+        if (p == null || p.length != GAIN_PARAMS) return false;
+        for (float v : p) if (!Float.isFinite(v)) return false;
+        for (int c = 0; c < 3; c++) {
+            float lo = p[c], hi = p[3 + c], gamma = p[6 + c], es = p[9 + c], eh = p[12 + c];
+            if (!(lo >= 1f / 65536 && lo <= hi && hi <= 65536)) return false;
+            if (!(gamma > 0 && gamma <= 16)) return false;
+            if (!(es >= 0 && es <= 1 && eh >= 0 && eh <= 1)) return false;
+        }
+        return p[15] >= 1 && p[15] <= p[16] && p[16] <= 65536;
     }
 
     private static void check(boolean ok, String what) throws ProtocolException {

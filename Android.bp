@@ -96,12 +96,14 @@ cc_defaults {
     name: "decoder_vm_common",
     srcs: [
         "vm/arena.cpp",
+        "vm/color.cpp",
         "vm/decoder_vm.cpp",
         "vm/fmt_dng.cpp",
         "vm/fmt_heif.cpp",
         "vm/fmt_ico.cpp",
         "vm/fmt_webp.cpp",
         "vm/fmt_wuffs.cpp",
+        "vm/gainmap.cpp",
         "vm/meta.cpp",
     ],
     cflags: [
@@ -122,6 +124,8 @@ cc_defaults {
         "libbinary_parse",
         "libimage_type_recognition",
         "libtiff_directory",
+        // Colour profiles, as Android's own decode reads them (vm/color.cpp).
+        "libskia_skcms",
         // For its header only: vm/fmt_wuffs.cpp compiles the file itself, with every function static.
         "libwuffs_mirror_release_c",
     ],
@@ -188,6 +192,22 @@ cc_binary_host {
     ],
 }
 
+// Test only: the gain map's XMP reading on the build machine, with AddressSanitizer (vm/gainmap_test.cpp).
+cc_test_host {
+    name: "decoder_vm_gainmap_test",
+    srcs: ["vm/gainmap_test.cpp"],
+    local_include_dirs: ["vm"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    sanitize: {
+        address: true,
+    },
+    gtest: false,
+    auto_gen_config: false,
+}
+
 // The initramfs: /init and the empty directories it mounts on. Fixed owner, times and inode numbers, so the same
 // program always gives the same bytes and the same signature. The virtualization APEX takes it with our guest kernel
 // as etc/decoder_vm_initrd.img and etc/fs/decoder_vm_kernel, so release signing signs both again with the key pvmfw
@@ -225,6 +245,19 @@ android_app {
     privileged: true,
     privapp_allowlist: "permissions/privapp-permissions-de.diamaneos.sanitizer.xml",
     system_ext_specific: true,
+}
+
+// The stored-VM recovery (StoredVm) on the build machine: plain Java, no device needed.
+java_test_host {
+    name: "DiamaneOSSanitizerHostTest",
+    srcs: [
+        "java/de/diamaneos/sanitizer/StoredVm.java",
+        "test/hostjava/**/*.java",
+    ],
+    static_libs: ["junit"],
+    test_options: {
+        unit_test: true,
+    },
 }
 
 // Test builds only, installed by hand as an ordinary app: the service's classes and the self-test activity. In no
