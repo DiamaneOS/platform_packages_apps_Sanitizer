@@ -275,6 +275,50 @@ genrule {
     cmd: "$(location decoder_vm_mkinitrd) $(out) $(in)",
 }
 
+// Fuzzing of what the decoder VM sends back, on the build machine (test/fuzz): GuestLink, the service's reading of
+// the VM's replies, and DecodeChecks, the callers' checks of the service's answers, each against fuzzed input and an
+// oracle of vm/proto.h and the contract. CoverageFuzzer (test/fuzz/engine) is a coverage-guided mutation fuzzer on
+// the tree's JaCoCo, as the tree has no Jazzer. This test replays the kept corpora (test/fuzz/corpus) and the seeds as
+// regression tests. Its jar runs the fuzzer too:
+//   java -cp DiamaneOSSanitizerFuzzTest.jar de.diamaneos.fuzz.CoverageFuzzer fuzz \
+//       de.diamaneos.sanitizer.GuestLinkFuzz CORPUS_DIR SECONDS [PLATEAU_SECONDS]
+// DecodeChecks compiles on the host against the contract's own AIDL files as plain Java (aidl_plain_java.py) and
+// stubs of the few android.graphics classes it names.
+python_binary_host {
+    name: "decode_api_plain_java",
+    main: "test/fuzz/tools/aidl_plain_java.py",
+    srcs: ["test/fuzz/tools/aidl_plain_java.py"],
+}
+
+genrule {
+    name: "decode_api_plain_java_srcs",
+    srcs: ["aidl/de/diamaneos/sanitizer/decode/*.aidl"],
+    tools: ["decode_api_plain_java"],
+    out: ["decode-api-plain.srcjar"],
+    cmd: "$(location decode_api_plain_java) $(out) $(in)",
+}
+
+java_test_host {
+    name: "DiamaneOSSanitizerFuzzTest",
+    srcs: [
+        "java/de/diamaneos/sanitizer/GuestLink.java",
+        "client/de/diamaneos/sanitizer/decode/DecodeChecks.java",
+        ":decode_api_plain_java_srcs",
+        "test/fuzz/engine/**/*.java",
+        "test/fuzz/java/**/*.java",
+        "test/fuzz/junit/**/*.java",
+        "test/fuzz/stubs/**/*.java",
+    ],
+    java_resource_dirs: ["test/fuzz/corpus"],
+    static_libs: [
+        "jacoco-core",
+        "junit",
+    ],
+    test_options: {
+        unit_test: true,
+    },
+}
+
 android_app {
     name: "DiamaneOSSanitizer",
     srcs: [
