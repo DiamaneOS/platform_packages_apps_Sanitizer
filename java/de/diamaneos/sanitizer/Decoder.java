@@ -291,7 +291,7 @@ final class Decoder implements GuestLink.Budget {
     private long mRefusalLoggedAt = Long.MIN_VALUE; // guarded by mLock
     private int mRefusalsUnlogged; // guarded by mLock
     private final Map<String, Integer> mActive = new HashMap<>();
-    // Per owner user and file: one user's strikes never count for another's copy of the file.
+    // Per user and file, or per authenticated recipient and file for URI shortcuts.
     private final Map<String, Integer> mStrikes = new LinkedHashMap<String, Integer>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
@@ -618,7 +618,8 @@ final class Decoder implements GuestLink.Budget {
         private boolean mOverlap; // another request was in the VM with it
         private String mRunBefore = "[]"; // the users whose images its VM start held when it was sent
         volatile boolean vmDown; // the VM went down (ended on its own, or stopped answering) during it: no strike
-        Object cacheKey; // the result cache's key and the file's digest, set when the request is not a ping
+        Object cacheKey; // the operation and input under this request's decode identity
+        Object shortcutRefusalKey; // only a synthesized worker-failure INVALID may use this recipient key
         String digestHex;
         volatile boolean bigLane; // the small lane sent it on: it goes to the big lane
         private boolean mOnward; // with mUsers: counted in mOnward until it is on the big lane's queue or ended
@@ -657,6 +658,16 @@ final class Decoder implements GuestLink.Budget {
         Request forUser(int owner) {
             user = owner;
             return this;
+        }
+
+        // Fresh shortcut VM identities share one bounded failure bucket. The authenticated
+        // recipient lane keeps failure keys separate within that bucket.
+        private int failureUser() {
+            return lane.startsWith("?shortcut:") ? NO_USER : user;
+        }
+
+        private String failureDigestKey() {
+            return failureUser() == NO_USER ? lane + '/' + digestHex : digestHex;
         }
 
         /** Marks it shared, not per-user content (Scheduler.Job.shared), and returns the request. */
@@ -717,15 +728,17 @@ final class Decoder implements GuestLink.Budget {
                 return false;
             }
             LifecycleFaults.at("request-prepare");
-            String digest = null;
-            Object key = null;
             if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK) {
                 byte[] d = r.source != null ? r.digest : ResultCache.digest(r.file, r.len);
-                digest = hex(d);
-                key = ResultCache.key(d, r.op, r.a, r.b, r.c, r.d, r.e, r.user);
-                r.cacheKey = key;
-                r.digestHex = digest;
-                ResultCache.Hit hit = mCache.get(key);
+                r.cacheKey = ResultCache.key(d, r.op, r.a, r.b, r.c, r.d, r.e, r.user);
+                r.digestHex = hex(d);
+                if (r.failureUser() == NO_USER) {
+                    r.shortcutRefusalKey = ResultCache.shortcutRefusalKey(r.cacheKey, r.lane);
+                }
+                ResultCache.Hit hit = mCache.get(r.cacheKey);
+                if (hit == null && r.shortcutRefusalKey != null) {
+                    hit = mCache.get(r.shortcutRefusalKey);
+                }
                 if (hit != null) {
                     // The cached pixels' own charge, one more reference for this caller: never charged twice. The request
                     // holds it before anything else happens.
@@ -734,7 +747,7 @@ final class Decoder implements GuestLink.Budget {
                     r.status = hit.answer.status;
                     return false;
                 }
-                if (poisoned(r.user, digest)) {
+                if (poisoned(r)) {
                     // It brought the VM down a short while ago: "unavailable" at once, nothing sent.
                     return false;
                 }
@@ -802,13 +815,13 @@ final class Decoder implements GuestLink.Budget {
             LifecycleFaults.at("cache");
             mCache.put(r.cacheKey, r.answer, r.charge());
         } else if (r.died && sameFile) {
-            if (r.vmDown) poison(r); else strike(r.digestHex, r.cacheKey, r);
+            if (r.vmDown) poison(r); else strike(r);
         }
     }
 
-    private void strike(String digest, Object key, Request r) {
+    private void strike(Request r) {
         int n;
-        String k = r.user + ":" + digest;
+        String k = r.failureUser() + ":" + r.failureDigestKey();
         synchronized (mStrikes) {
             n = mStrikes.getOrDefault(k, 0) + 1;
             mStrikes.put(k, n);
@@ -817,7 +830,7 @@ final class Decoder implements GuestLink.Budget {
             // Twice now: not bad luck but the file. Answered INVALID and remembered.
             GuestLink.Answer a = new GuestLink.Answer();
             a.status = GuestLink.INVALID;
-            mCache.put(key, a, null);
+            mCache.put(r.shortcutRefusalKey != null ? r.shortcutRefusalKey : r.cacheKey, a, null);
             r.answer = a;
             r.status = GuestLink.INVALID;
         }
@@ -829,17 +842,18 @@ final class Decoder implements GuestLink.Budget {
         long now = mClock.now();
         long[] e;
         synchronized (mPoison) {
-            LinkedHashMap<String, long[]> own = mPoison.computeIfAbsent(r.user, u ->
+            LinkedHashMap<String, long[]> own = mPoison.computeIfAbsent(r.failureUser(), u ->
                     new LinkedHashMap<String, long[]>(16, 0.75f, true) {
                         @Override
                         protected boolean removeEldestEntry(Map.Entry<String, long[]> eldest) {
                             return size() > POISON_PER_USER;
                         }
                     });
-            e = own.get(r.digestHex);
+            final String key = r.failureDigestKey();
+            e = own.get(key);
             if (e == null || e[1] <= now) {
                 e = new long[] {0, 0, 0};
-                own.put(r.digestHex, e);
+                own.put(key, e);
             }
             e[0] += r.mOverlap ? 1 : 2;
             e[1] = now + POISON_MILLIS; // [2]: whether a refusal was logged
@@ -849,23 +863,24 @@ final class Decoder implements GuestLink.Budget {
                         : ", other requests were in the VM: counted once"));
     }
 
-    // Whether this user's image brought the VM down lately. Only that user's own list is looked at.
-    private boolean poisoned(int user, String digest) {
+    // Whether this user's image brought the VM down lately.
+    private boolean poisoned(Request request) {
         long now = mClock.now();
         boolean first;
         synchronized (mPoison) {
-            LinkedHashMap<String, long[]> own = mPoison.get(user);
-            long[] e = own != null ? own.get(digest) : null;
+            LinkedHashMap<String, long[]> own = mPoison.get(request.failureUser());
+            final String key = request.failureDigestKey();
+            long[] e = own != null ? own.get(key) : null;
             if (e == null) return false;
             if (e[1] <= now) {
-                own.remove(digest);
+                own.remove(key);
                 return false;
             }
             if (e[0] < 2) return false;
             first = e[2] == 0;
             e[2] = 1;
         }
-        if (first) Log.i(TAG_USERS, "an image of user " + user + " refused at once: it brought the VM down");
+        if (first) Log.i(TAG_USERS, "an image of user " + request.user + " refused at once: it brought the VM down");
         return true;
     }
 
