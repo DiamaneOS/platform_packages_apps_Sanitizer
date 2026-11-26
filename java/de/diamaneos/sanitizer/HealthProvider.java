@@ -80,7 +80,7 @@ public final class HealthProvider extends ContentProvider {
     private static Decoder.Request call(Decoder d, int op, int a, int b, byte[] file, long millis) {
         d.clearCache();
         return d.run(new Decoder.Request(op, a, b, file, file == null ? 0 : file.length, 0, "health", true,
-                SystemClock.uptimeMillis() + millis));
+                SystemClock.uptimeMillis() + millis).forUser(Decoder.ANY_USER));
     }
 
     private static String describe(Decoder.Request r) {

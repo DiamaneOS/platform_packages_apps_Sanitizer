@@ -408,7 +408,7 @@ public class SelfTestActivity extends Activity {
 
     private Decoder.Request call(Decoder d, int op, int a, int b, byte[] file, long millis) {
         return d.run(new Decoder.Request(op, a, b, file, file == null ? 0 : file.length, 0, "selftest", true,
-                SystemClock.uptimeMillis() + millis));
+                SystemClock.uptimeMillis() + millis).forUser(Decoder.ANY_USER));
     }
 
     private void vmChecks() throws Exception {
@@ -837,7 +837,7 @@ public class SelfTestActivity extends Activity {
 
     private Decoder.Request hookCall(Decoder d, int hook, byte[] input) {
         return d.run(new Decoder.Request(GuestLink.OP_HOOK, hook, 0, input, input.length, 0, "selftest", true,
-                SystemClock.uptimeMillis() + 30000));
+                SystemClock.uptimeMillis() + 30000).forUser(Decoder.ANY_USER));
     }
 
     private static byte[] replace(byte[] in, byte[] from, byte[] to) {

@@ -79,6 +79,11 @@ final class GuestVm implements Decoder.Vm {
     static final int LANE_VCPUS = 2;
     private volatile String mCpus = "not started";
     private volatile String mLastError = "";
+    // How each VM start ended, guarded by mEnds (never by this object: link() holds that while it waits for a start,
+    // and the callbacks must get through): the last one this service stopped, the last one that ended on its own.
+    private final Object mEnds = new Object();
+    private int mStopAsked = -1;
+    private int mEndedOnItsOwn = -1;
 
     GuestVm(Context context, File kernel, File initrd, long memoryBytes) {
         this(context, kernel, initrd, memoryBytes, false);
@@ -148,6 +153,9 @@ final class GuestVm implements Decoder.Vm {
             mLinks[i] = null;
         }
         if (mVm != null) {
+            synchronized (mEnds) {
+                mStopAsked = mGeneration;
+            }
             try {
                 mVm.stop();
             } catch (Exception e) {
@@ -192,11 +200,13 @@ final class GuestVm implements Decoder.Vm {
                     mLastError = printable("VM error " + errorCode + ": " + message);
                     Log.e(TAG, mLastError);
                     mStopped = true;
+                    ended(generation);
                 }
                 @Override public void onStopped(VirtualMachine v, int reason) {
                     if (generation != mGeneration) return;
                     Log.w(TAG, "VM stopped, reason " + reason);
                     mStopped = true;
+                    ended(generation);
                 }
             });
             mStartedAt = SystemClock.uptimeMillis();
@@ -301,6 +311,33 @@ final class GuestVm implements Decoder.Vm {
     @Override
     public int generation() {
         return mGeneration;
+    }
+
+    // A callback told that this VM start ended: on its own, unless this service had stopped it.
+    private void ended(int generation) {
+        synchronized (mEnds) {
+            if (mStopAsked != generation) mEndedOnItsOwn = generation;
+            mEnds.notifyAll();
+        }
+    }
+
+    @Override
+    public boolean endedOnItsOwn(int generation, long waitMillis) {
+        long until = SystemClock.uptimeMillis() + waitMillis;
+        synchronized (mEnds) {
+            for (;;) {
+                if (mEndedOnItsOwn == generation) return true;
+                if (mStopAsked == generation) return false;
+                long left = until - SystemClock.uptimeMillis();
+                if (left <= 0) return false;
+                try {
+                    mEnds.wait(left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
     }
 
     /** Whether this VM has the small lane (two lanes, two vCPUs or more). */

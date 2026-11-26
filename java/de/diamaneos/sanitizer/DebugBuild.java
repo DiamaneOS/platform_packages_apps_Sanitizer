@@ -50,6 +50,35 @@ final class DebugBuild {
         return debuggable() && SystemProperties.getBoolean(SINGLE_LANE, false);
     }
 
+    // A test lowers the decoder's idle restart limits (Decoder.Limits), debuggable builds only: recycle a run after so
+    // many images or seconds, and allow a restart when idle so many seconds after the last. Read at each idle check,
+    // so they take effect at once. Empty: the built-in limits.
+    static final String RECYCLE_IMAGES = "debug.diamaneos.decoder.recycle_images";
+    static final String RECYCLE_AGE_S = "debug.diamaneos.decoder.recycle_age_s";
+    static final String IDLE_RESTART_GAP_S = "debug.diamaneos.decoder.idle_restart_gap_s";
+
+    /** The decoder's idle restart limits: the built-in ones, lowered by a test on debuggable builds only. */
+    static Decoder.Limits decoderLimits() {
+        if (!debuggable()) return Decoder.DEFAULT_LIMITS;
+        final Decoder.Limits d = Decoder.DEFAULT_LIMITS;
+        return new Decoder.Limits() {
+            @Override public long recycleAgeMillis() {
+                long s = SystemProperties.getLong(RECYCLE_AGE_S, 0);
+                return s > 0 ? Math.min(s * 1000, d.recycleAgeMillis()) : d.recycleAgeMillis();
+            }
+
+            @Override public int recycleImages() {
+                int n = SystemProperties.getInt(RECYCLE_IMAGES, 0);
+                return n > 0 ? Math.min(n, d.recycleImages()) : d.recycleImages();
+            }
+
+            @Override public long idleRestartGapMillis() {
+                long s = SystemProperties.getLong(IDLE_RESTART_GAP_S, 0);
+                return s > 0 ? Math.min(s * 1000, d.idleRestartGapMillis()) : d.idleRestartGapMillis();
+            }
+        };
+    }
+
     /** Debuggable builds only: timing lines per request in the log (lane, queue wait, VM time). */
     static boolean timingLog() {
         return debuggable();

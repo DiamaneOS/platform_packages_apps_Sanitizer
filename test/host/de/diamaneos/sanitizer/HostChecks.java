@@ -947,8 +947,11 @@ public final class HostChecks {
         final java.util.ArrayDeque<Object> smallScript = new java.util.ArrayDeque<>(); // the small lane's
         Object always; // used when the script is empty
         Object smallAlways;
+        // Or, when set, a fresh channel for every connection once the script is empty.
+        java.util.function.Supplier<GuestLink.Channel> alwaysMade, smallAlwaysMade;
         boolean nextReused;
         boolean lanes;
+        boolean countStarts; // a link while the VM is stopped starts it: a new generation
         volatile boolean held;
         volatile int links, smallLinks, stops, drops;
         private boolean mReused;
@@ -960,14 +963,16 @@ public final class HostChecks {
             synchronized (this) {
                 if (small) {
                     smallLinks++;
-                    next = smallScript.isEmpty() ? smallAlways : smallScript.poll();
+                    next = !smallScript.isEmpty() ? smallScript.poll()
+                            : smallAlwaysMade != null ? smallAlwaysMade.get() : smallAlways;
                 } else {
                     links++;
-                    next = script.isEmpty() ? always : script.poll();
+                    next = !script.isEmpty() ? script.poll() : alwaysMade != null ? alwaysMade.get() : always;
                 }
                 mReused = nextReused;
                 nextReused = false;
                 if (next instanceof IOException) throw (IOException) next;
+                if (countStarts && !mRunning) generation++;
                 mRunning = true;
             }
             if (generationOnRead && next instanceof FailingChannel) {
@@ -984,8 +989,11 @@ public final class HostChecks {
                     @Override public void close() {}
                 });
             }
+            if (next instanceof byte[] && answerPings) return new GuestLink(new OpChannel((byte[]) next));
             return new GuestLink(next instanceof byte[] ? new FakeChannel((byte[]) next) : (GuestLink.Channel) next);
         }
+
+        boolean answerPings; // a reply from the script answers a ping as a ping (the warm start after a restart)
 
         @Override public boolean lanes() {
             return lanes;
@@ -1002,9 +1010,20 @@ public final class HostChecks {
             return lanes ? "2" : "1";
         }
 
-        @Override public synchronized void stop() {
-            stops++;
-            mRunning = false;
+        volatile long stopMillis; // real time a stop takes (a VM stop on the phone takes 0.6 to 1 s)
+
+        @Override public void stop() {
+            if (stopMillis > 0) {
+                try {
+                    Thread.sleep(stopMillis);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            synchronized (this) {
+                stops++;
+                mRunning = false;
+            }
         }
 
         @Override public synchronized boolean isRunning() {
@@ -1026,6 +1045,76 @@ public final class HostChecks {
         @Override public boolean heldDown() {
             return held;
         }
+
+        volatile int endedGeneration = -1; // the VM start that ended on its own (DyingChannel)
+
+        @Override public boolean endedOnItsOwn(int generation, long waitMillis) {
+            return endedGeneration == generation;
+        }
+
+        synchronized void died() {
+            endedGeneration = generation;
+            mRunning = false;
+        }
+    }
+
+    /** A link that answers a ping as a ping and anything else with its reply. */
+    static final class OpChannel implements GuestLink.Channel {
+        private final byte[] mReply;
+        private final byte[] mHead = new byte[8];
+        private int mHeadAt;
+        private FakeChannel mOut;
+
+        OpChannel(byte[] reply) {
+            mReply = reply;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len, long deadline) {
+            if (mOut == null) {
+                int op = ByteBuffer.wrap(mHead).order(ByteOrder.LITTLE_ENDIAN).getInt(4);
+                mOut = new FakeChannel(op == GuestLink.OP_PING
+                        ? cat(reply(GuestLink.REPLY_MAGIC, 0, 0, 0, 0, 2, 0), end(0)) : mReply);
+            }
+            return mOut.read(b, off, len, deadline);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len, long deadline) {
+            int k = Math.min(len, mHead.length - mHeadAt);
+            if (k > 0) System.arraycopy(b, off, mHead, mHeadAt, k);
+            mHeadAt += Math.max(k, 0);
+        }
+
+        @Override public void close() {}
+    }
+
+    /** A link to a VM that ends on its own (a guest kernel panic) once the request is sent: the connection breaks. */
+    static final class DyingChannel implements GuestLink.Channel {
+        final FakeVm vm;
+        final java.util.concurrent.CountDownLatch release; // null: at once
+
+        DyingChannel(FakeVm vm, java.util.concurrent.CountDownLatch release) {
+            this.vm = vm;
+            this.release = release;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len, long deadline) throws IOException {
+            if (release != null) {
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new java.io.InterruptedIOException();
+                }
+            }
+            vm.died();
+            throw new IOException("connection reset by the VM's end");
+        }
+
+        @Override public void write(byte[] b, int off, int len, long deadline) {}
+
+        @Override public void close() {}
     }
 
     /** A link whose reads fail: with an OutOfMemoryError (the service's own heap) or past its deadline. */
@@ -1114,17 +1203,19 @@ public final class HostChecks {
 
     static Decoder.Request probe(Decoder d, byte[] file, String lane) {
         if (!d.reserve(lane, file.length)) throw new IllegalStateException("no budget for the test input");
-        return d.run(new Decoder.Request(GuestLink.OP_PROBE, 0, 0, file, file.length, file.length, lane, false, FAR));
+        return d.run(new Decoder.Request(GuestLink.OP_PROBE, 0, 0, file, file.length, file.length, lane, false, FAR)
+                .forUser(0));
     }
 
     static Decoder.Request thumb(Decoder d, byte[] file, int box, String lane) {
         if (!d.reserve(lane, file.length)) throw new IllegalStateException("no budget for the test input");
         return d.run(new Decoder.Request(GuestLink.OP_THUMBNAIL, box, box, file, file.length, file.length, lane, false,
-                FAR));
+                FAR).forUser(0));
     }
 
     static Decoder.Request streamed(Decoder d, FakeSource src, byte[] digest, String lane) {
-        Decoder.Request r = new Decoder.Request(GuestLink.OP_THUMBNAIL, 64, 64, null, src.len, 0, lane, false, FAR);
+        Decoder.Request r = new Decoder.Request(GuestLink.OP_THUMBNAIL, 64, 64, null, src.len, 0, lane, false, FAR)
+                .forUser(0);
         r.source = src;
         r.digest = digest;
         return d.run(r);
@@ -1132,6 +1223,663 @@ public final class HostChecks {
 
     static void check(String what, boolean ok, String detail) {
         if (ok) pass(what, detail); else fail(what, detail);
+    }
+
+    /** A request of user {@code user} on its own thread: its status, or Integer.MIN_VALUE until it ends. */
+    static Thread request(Decoder d, int op, byte[] file, int user, boolean urgent, String lane, int[] status,
+            int at, List<Integer> order) {
+        return request(d, op, file, user, false, urgent, lane, status, at, order);
+    }
+
+    /** {@link #request}, shared ({@code shared}: SystemUI's or the system server's own image) or per-user content. */
+    static Thread request(Decoder d, int op, byte[] file, int user, boolean shared, boolean urgent, String lane,
+            int[] status, int at, List<Integer> order) {
+        Thread t = new Thread(() -> {
+            if (!d.reserve(lane, file.length)) {
+                status[at] = -99;
+                return;
+            }
+            int box = op == GuestLink.OP_THUMBNAIL ? 8 : 0;
+            Decoder.Request q = new Decoder.Request(op, box, box, file, file.length, file.length, lane, urgent, FAR)
+                    .forUser(user);
+            Decoder.Request r = d.run(shared ? q.sharedImage() : q);
+            status[at] = r.status;
+            synchronized (order) {
+                order.add(at);
+            }
+        });
+        t.start();
+        return t;
+    }
+
+    // The users of per-user content among the users a VM start saw (ANY_USER: shared images and work of no user).
+    static int perUser(java.util.Set<Integer> users) {
+        int n = 0;
+        for (int u : users) if (u != Decoder.ANY_USER) n++;
+        return n;
+    }
+
+    // One user's per-user content in the VM: every VM start sees per-user content of one user only, urgent requests
+    // switch at once and in the order they came, background work is batched, shared images of every user go into
+    // any VM start without a switch, a request of no known user never reaches the VM, answers are kept per owner user.
+    // Idle restarts never: the one-user checks count VM starts.
+    static final Decoder.Limits NO_IDLE_RESTARTS = limits(Long.MAX_VALUE / 4, Integer.MAX_VALUE, Long.MAX_VALUE / 4);
+
+    static Decoder.Limits limits(long ageMillis, int images, long gapMillis) {
+        return new Decoder.Limits() {
+            @Override public long recycleAgeMillis() {
+                return ageMillis;
+            }
+
+            @Override public int recycleImages() {
+                return images;
+            }
+
+            @Override public long idleRestartGapMillis() {
+                return gapMillis;
+            }
+        };
+    }
+
+    // Every request sent to a VM, in the order sent: {decoder, VM start, user, shared}. Each fake VM counts its starts
+    // from 1, so the checks number their decoders (decoder()).
+    static final List<int[]> SENT = java.util.Collections.synchronizedList(new ArrayList<>());
+    static volatile int sDecoder;
+
+    static Decoder decoder(FakeVm vm, Scheduler.Clock c) {
+        sDecoder++;
+        return new Decoder(vm, c);
+    }
+
+    static void recordSent() {
+        Decoder.sAllSentForTest = (generation, r) -> {
+            if (r.user != Decoder.ANY_USER) SENT.add(new int[] {sDecoder, generation, r.user, r.shared ? 1 : 0});
+        };
+    }
+
+    // The tight user rule over SENT: a per-user request of a user only goes into a VM start that got no image of
+    // another user before it, shared images included. Null when it holds, else the first break.
+    static String perUserAfterOther() {
+        java.util.Map<Long, java.util.Set<Integer>> seen = new java.util.HashMap<>();
+        synchronized (SENT) {
+            for (int[] x : SENT) {
+                long start = ((long) x[0] << 32) | x[1];
+                java.util.Set<Integer> before = seen.computeIfAbsent(start, k -> new java.util.TreeSet<>());
+                if (x[3] == 0) {
+                    for (int u : before) {
+                        if (u != x[2]) return "decoder " + x[0] + " VM start " + x[1] + ": per-user request of user "
+                                + x[2] + " after an image of user " + u + " (" + before + ")";
+                    }
+                }
+                before.add(x[2]);
+            }
+        }
+        return null;
+    }
+
+    static void userChecks() throws Exception {
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(1000);
+        Scheduler.Clock c = clock::get;
+        Decoder.sLimits = NO_IDLE_RESTARTS;
+        java.util.Map<Integer, java.util.Set<Integer>> usersPerStart = new java.util.concurrent.ConcurrentHashMap<>();
+        Decoder.sSentForTest = (generation, user) ->
+                usersPerStart.computeIfAbsent(generation, g -> java.util.concurrent.ConcurrentHashMap.newKeySet())
+                        .add(user);
+        recordSent();
+        // The fake clock moves on its own, so idle times and background waits pass.
+        Thread ticker = new Thread(() -> {
+            try {
+                for (;;) {
+                    Thread.sleep(5);
+                    clock.addAndGet(50);
+                }
+            } catch (InterruptedException e) {
+                // done
+            }
+        });
+        ticker.setDaemon(true);
+        ticker.start();
+        try {
+            // Background work of two users at once, on both lanes: no VM start ever holds both, and the work is
+            // batched into few starts.
+            FakeVm vm = new FakeVm();
+            vm.countStarts = true;
+            vm.lanes = true;
+            vm.always = thumbOk(8, 8);
+            vm.smallAlways = thumbOk(8, 8);
+            Decoder d = decoder(vm, c);
+            int n = 40;
+            int[] status = new int[n];
+            java.util.Arrays.fill(status, Integer.MIN_VALUE);
+            List<Integer> order = new ArrayList<>();
+            List<Thread> threads = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                int user = i % 2 == 0 ? 0 : 10;
+                byte[] file = i % 4 < 2 ? new byte[] {(byte) i, 1} : new byte[GuestLink.SMALL_INPUT_BYTES + 1 + i];
+                threads.add(request(d, GuestLink.OP_THUMBNAIL, file, user, false, user + "/app" + (i % 3), status, i,
+                        order));
+            }
+            for (Thread t : threads) t.join(30000);
+            boolean allOk = true;
+            for (int st : status) allOk &= st == GuestLink.OK;
+            boolean oneUser = true;
+            for (java.util.Set<Integer> users : usersPerStart.values()) oneUser &= perUser(users) <= 1;
+            check("users: two users' background work never meets in one VM start", allOk && oneUser
+                    && d.switches() <= 4 && d.held() == 0, "all ok " + allOk + ", users per start " + usersPerStart
+                    + ", switches " + d.switches() + ", held " + d.held());
+
+            // An urgent request of another user while one user's background work runs: a switch at once, the urgent
+            // request answered before the rest of the background work. The background work is answered too.
+            usersPerStart.clear();
+            vm = new FakeVm();
+            vm.countStarts = true;
+            HeldChannel busy = new HeldChannel(thumbOk(8, 8));
+            vm.script.add(busy);
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            status = new int[12];
+            java.util.Arrays.fill(status, Integer.MIN_VALUE);
+            order = new ArrayList<>();
+            threads = new ArrayList<>();
+            threads.add(request(d, GuestLink.OP_THUMBNAIL, new byte[] {1}, 0, false, "0/scan", status, 0, order));
+            Thread.sleep(100); // user 0's first background request is in the VM
+            for (int i = 1; i < 10; i++) {
+                threads.add(request(d, GuestLink.OP_THUMBNAIL, new byte[] {(byte) (10 + i)}, 0, false, "0/scan",
+                        status, i, order));
+            }
+            Thread.sleep(100);
+            threads.add(request(d, GuestLink.OP_THUMBNAIL, new byte[] {99}, 10, true, "10/notes", status, 10, order));
+            Thread.sleep(100);
+            boolean waitedForTheVm = status[10] == Integer.MIN_VALUE; // the request in the VM is not done yet
+            busy.release.countDown();
+            for (Thread t : threads) t.join(30000);
+            // The request in the VM and the urgent one end right after each other: their threads note them in
+            // either order. Every other background request comes after the urgent one.
+            int urgentAt = order.indexOf(10);
+            boolean beforeRest = urgentAt <= 1 && order.indexOf(0) <= 1;
+            for (int i = 1; i < 10; i++) beforeRest &= order.indexOf(i) > urgentAt;
+            boolean oneUser2 = true;
+            for (java.util.Set<Integer> users : usersPerStart.values()) oneUser2 &= perUser(users) <= 1;
+            check("users: an urgent request of another user switches at once, after the request in the VM",
+                    waitedForTheVm && beforeRest && status[10] == GuestLink.OK && oneUser2 && d.switches() >= 1,
+                    "urgent answered at " + urgentAt + " of " + order + ", users per start " + usersPerStart
+                            + ", switches " + d.switches());
+
+            // Urgent requests of two users go in the order they came, each switch only when the oldest one is of
+            // the other user: 0, 0, 10, 10, 0 is three VM starts, not five.
+            usersPerStart.clear();
+            vm = new FakeVm();
+            vm.countStarts = true;
+            HeldChannel hold = new HeldChannel(thumbOk(8, 8));
+            vm.script.add(hold);
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            status = new int[5];
+            java.util.Arrays.fill(status, Integer.MIN_VALUE);
+            order = new ArrayList<>();
+            threads = new ArrayList<>();
+            int[] users = {0, 0, 10, 10, 0};
+            for (int i = 0; i < users.length; i++) {
+                threads.add(request(d, GuestLink.OP_THUMBNAIL, new byte[] {(byte) (40 + i)}, users[i], true,
+                        users[i] + "/a" + i, status, i, order));
+                Thread.sleep(60);
+            }
+            hold.release.countDown();
+            for (Thread t : threads) t.join(30000);
+            check("users: urgent requests of two users in the order they came, three VM starts",
+                    order.equals(java.util.Arrays.asList(0, 1, 2, 3, 4)) && usersPerStart.size() == 3,
+                    "order " + order + ", users per start " + usersPerStart);
+
+            // Shared images of two users in turn (SystemUI's notifications of the personal and the work profile): no
+            // switch at all while the run took no per-user content, and they never bind a VM start. Once it took
+            // user 0's per-user content (a switch: the run had user 10's images), user 10's next shared image needs
+            // a fresh run.
+            usersPerStart.clear();
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            status = new int[10];
+            java.util.Arrays.fill(status, Integer.MIN_VALUE);
+            order = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                int user = i % 2 == 0 ? 0 : 10;
+                request(d, GuestLink.OP_THUMBNAIL, new byte[] {(byte) (50 + i)}, user, true, true, user + "/sysui",
+                        status, i, order).join(30000);
+            }
+            int sharedSwitches = d.switches();
+            int sharedStarts = usersPerStart.size();
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {58}, 0, false, true, "0/mp", status, 8, order).join(30000);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {59}, 10, true, true, "10/sysui", status, 9, order)
+                    .join(30000);
+            boolean sharedOk = true;
+            for (int st : status) sharedOk &= st == GuestLink.OK;
+            check("users: shared images of two users in turn share a VM start until it takes per-user content",
+                    sharedOk && sharedSwitches == 0 && sharedStarts == 1 && d.switches() == 2
+                            && usersPerStart.size() == 3, "switches " + sharedSwitches + " then " + d.switches()
+                            + ", users per start " + usersPerStart);
+
+            // Per-user content of two users in turn (thumbnails of the personal and the work profile): a switch each
+            // time, and per-user content of two users never in one VM start, shared images beside either.
+            usersPerStart.clear();
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            status = new int[8];
+            java.util.Arrays.fill(status, Integer.MIN_VALUE);
+            order = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                int user = (i / 2) % 2 == 0 ? 0 : 10;
+                boolean shared = i % 2 == 1; // every second one SystemUI's, of the same user
+                request(d, GuestLink.OP_THUMBNAIL, new byte[] {(byte) (70 + i)}, user, shared, true,
+                        user + (shared ? "/sysui" : "/mp"), status, i, order).join(30000);
+            }
+            boolean perOk = true;
+            for (int st : status) perOk &= st == GuestLink.OK;
+            boolean onePer = true;
+            for (java.util.Set<Integer> seen : usersPerStart.values()) onePer &= perUser(seen) <= 1;
+            check("users: per-user content of two users in turn switches, never two in one VM start", perOk && onePer
+                    && d.switches() == 3, "switches " + d.switches() + ", users per start " + usersPerStart);
+
+            // A request of no known user: refused, never sent, its budget back.
+            vm = new FakeVm();
+            vm.always = probeOk();
+            d = decoder(vm, c);
+            byte[] f = {5, 5, 5};
+            d.reserve("x", f.length);
+            Decoder.Request none = d.run(new Decoder.Request(GuestLink.OP_PROBE, 0, 0, f, f.length, f.length, "x",
+                    true, FAR));
+            check("users: a request of no known user never reaches the VM", none.status == Decoder.UNAVAILABLE
+                    && vm.links == 0 && d.held() == 0, "status " + none.status + ", links " + vm.links);
+
+            // Answers are kept per owner user: the same file of another user goes to the VM again (in its own VM
+            // start), the first user's second ask is answered from the cache.
+            usersPerStart.clear();
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.always = probeOk();
+            d = decoder(vm, c);
+            byte[] same = {7, 7, 7, 7};
+            int[] st = new int[3];
+            List<Integer> o = new ArrayList<>();
+            request(d, GuestLink.OP_PROBE, same, 0, true, "0/a", st, 0, o).join(30000);
+            int linksAfterFirst = vm.links;
+            request(d, GuestLink.OP_PROBE, same, 10, true, "10/a", st, 1, o).join(30000);
+            int linksAfterOther = vm.links;
+            request(d, GuestLink.OP_PROBE, same, 0, true, "0/a", st, 2, o).join(30000);
+            check("users: answers are kept per owner user", st[0] == GuestLink.OK && st[1] == GuestLink.OK
+                    && st[2] == GuestLink.OK && linksAfterOther == linksAfterFirst + 1 && vm.links == linksAfterOther
+                    && usersPerStart.size() == 2, "links " + linksAfterFirst + "/" + linksAfterOther + "/" + vm.links
+                    + ", users per start " + usersPerStart);
+            String broken = perUserAfterOther();
+            check("users: per-user content never follows another user's image in a VM start", broken == null,
+                    broken == null ? SENT.size() + " requests sent" : broken);
+        } finally {
+            ticker.interrupt();
+            Decoder.sSentForTest = null;
+            Decoder.sAllSentForTest = null;
+            Decoder.sLimits = Decoder.DEFAULT_LIMITS;
+        }
+    }
+
+    static boolean waitFor(java.util.function.BooleanSupplier what, long realMillis) throws InterruptedException {
+        long until = System.nanoTime() + realMillis * 1000000;
+        while (!what.getAsBoolean()) {
+            if (System.nanoTime() > until) return false;
+            Thread.sleep(10);
+        }
+        return true;
+    }
+
+    static boolean allOk(int[] status) {
+        for (int st : status) if (st != GuestLink.OK) return false;
+        return true;
+    }
+
+    static int[] unset(int n) {
+        int[] a = new int[n];
+        java.util.Arrays.fill(a, Integer.MIN_VALUE);
+        return a;
+    }
+
+    // The VM start the last request of this decoder was sent to (SENT).
+    static int lastStart() {
+        synchronized (SENT) {
+            return SENT.isEmpty() ? -1 : SENT.get(SENT.size() - 1)[1];
+        }
+    }
+
+    // Restarts kept out of the way: the tight user rule, shared images held while a user browses, clean and recycle
+    // restarts when idle (rate-limited, the VM up again at once), early switches, images that brought the VM down.
+    static void restartChecks() throws Exception {
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(1000);
+        Scheduler.Clock c = clock::get;
+        Thread ticker = new Thread(() -> {
+            try {
+                for (;;) {
+                    Thread.sleep(5);
+                    clock.addAndGet(50); // ten times real time
+                }
+            } catch (InterruptedException e) {
+                // done
+            }
+        });
+        ticker.setDaemon(true);
+        ticker.start();
+        recordSent();
+        byte[] big = new byte[GuestLink.SMALL_INPUT_BYTES + 100];
+        try {
+            // The tight rule: a shared image of user 10 never goes into a run that took user 0's per-user content (a
+            // fresh one for it), and user 0's next per-user request goes into a fresh VM start, never after it.
+            Decoder.sLimits = NO_IDLE_RESTARTS;
+            FakeVm vm = new FakeVm();
+            vm.countStarts = true;
+            vm.always = thumbOk(8, 8);
+            Decoder d = decoder(vm, c);
+            int[] st = unset(3);
+            List<Integer> o = new ArrayList<>();
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {80}, 0, false, true, "0/mp", st, 0, o).join(30000);
+            Thread.sleep(300); // user 0 paused: the shared image is not held
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {81}, 10, true, true, "10/sysui", st, 1, o).join(30000);
+            int sharedStart = lastStart();
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {82}, 0, false, true, "0/mp", st, 2, o).join(30000);
+            int perUserStart = lastStart();
+            check("restarts: per-user content never goes into a run that took another user's shared image",
+                    allOk(st) && d.switches() == 2 && perUserStart == sharedStart + 1,
+                    "statuses " + java.util.Arrays.toString(st) + ", switches " + d.switches() + ", starts "
+                            + sharedStart + "/" + perUserStart);
+
+            // Hold during browsing: user 0's next thumbnail goes before user 10's shared image that came first, and
+            // the shared image then gets a fresh run (one switch), never the one with user 0's thumbnails.
+            vm = new FakeVm();
+            vm.countStarts = true;
+            HeldChannel hold = new HeldChannel(thumbOk(8, 8));
+            vm.script.add(hold);
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(3);
+            o = new ArrayList<>();
+            Thread p1 = request(d, GuestLink.OP_THUMBNAIL, new byte[] {83}, 0, false, true, "0/mp", st, 0, o);
+            Thread.sleep(50);
+            Thread s10 = request(d, GuestLink.OP_THUMBNAIL, new byte[] {84}, 10, true, true, "10/sysui", st, 1, o);
+            Thread.sleep(20);
+            Thread p2 = request(d, GuestLink.OP_THUMBNAIL, new byte[] {85}, 0, false, false, "0/mp", st, 2, o);
+            Thread.sleep(20);
+            hold.release.countDown();
+            p1.join(30000);
+            s10.join(30000);
+            p2.join(30000);
+            check("restarts: another user's shared image waits while a user browses, then a fresh run",
+                    allOk(st) && o.equals(java.util.Arrays.asList(0, 2, 1)) && d.switches() == 1
+                            && vm.generation == 3, "order " + o + ", switches " + d.switches() + ", statuses "
+                            + java.util.Arrays.toString(st));
+
+            // Held at most HOLD_LIMIT_MILLIS, but never beside per-user content of another user: with user 0's large
+            // decode still in the VM (two lanes), the shared image waits for it past the hold, then a fresh run.
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.lanes = true;
+            hold = new HeldChannel(thumbOk(8, 8));
+            vm.script.add(hold);
+            vm.always = thumbOk(8, 8);
+            vm.smallAlways = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(2);
+            o = new ArrayList<>();
+            p1 = request(d, GuestLink.OP_THUMBNAIL, big, 0, false, true, "0/mp", st, 0, o);
+            Thread.sleep(50);
+            long t0 = clock.get();
+            s10 = request(d, GuestLink.OP_THUMBNAIL, new byte[] {86}, 10, true, true, "10/sysui", st, 1, o);
+            Thread.sleep(40);
+            boolean heldFirst = st[1] == Integer.MIN_VALUE;
+            FakeVm vh = vm;
+            boolean pastHold = waitFor(() -> clock.get() - t0 > Decoder.HOLD_LIMIT_MILLIS + 1000, 5000);
+            boolean waitedForDecode = st[1] == Integer.MIN_VALUE && vh.generation == 2;
+            hold.release.countDown();
+            p1.join(30000);
+            s10.join(30000);
+            check("restarts: a shared image is held at most HOLD_LIMIT_MILLIS, then waits for the user's long decode",
+                    heldFirst && pastHold && waitedForDecode && allOk(st) && d.switches() == 1 && vm.generation == 3,
+                    "held " + heldFirst + ", waited for the decode past the hold " + waitedForDecode + ", switches "
+                            + d.switches() + ", VM starts " + vm.generation);
+
+            // Passed over at most once: user 10's shared image after user 0's thumbnail gets a fresh run, so user
+            // 0's next thumbnail switches. A user 10 image queued during the (slow) restart has waited past
+            // HOLD_MAX_MILLIS when the new run starts, and still waits behind user 0's thumbnails and for
+            // HOLD_MAX_MILLIS of the new run, so user 0's thumbnails need no second switch (the phone's cascade,
+            // 2026-11-20, measure8 B). Then it gets a fresh run of its own: three switches in all.
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.lanes = true;
+            vm.always = thumbOk(8, 8);
+            vm.smallAlways = thumbOk(8, 8);
+            vm.stopMillis = 250; // 2500 ms on the fake clock
+            d = decoder(vm, c);
+            st = unset(5);
+            o = new ArrayList<>();
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {70}, 0, false, true, "0/mp", st, 0, o).join(30000);
+            Thread.sleep(300);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {71}, 10, true, true, "10/sysui", st, 1, o).join(30000);
+            Thread q2 = request(d, GuestLink.OP_THUMBNAIL, big, 0, false, true, "0/mp", st, 2, o);
+            Thread.sleep(60); // the switch is under way
+            Thread w2 = request(d, GuestLink.OP_THUMBNAIL, new byte[] {72}, 10, true, true, "10/sysui", st, 3, o);
+            q2.join(30000);
+            Thread.sleep(20);
+            Thread q3 = request(d, GuestLink.OP_THUMBNAIL, new byte[] {73}, 0, false, true, "0/mp", st, 4, o);
+            q3.join(30000);
+            w2.join(30000);
+            check("restarts: a thumbnail that waited for a switch is not passed over again",
+                    allOk(st) && d.switches() == 3 && o.indexOf(2) < o.indexOf(3) && o.indexOf(4) < o.indexOf(3),
+                    "order " + o + ", switches " + d.switches() + ", statuses " + java.util.Arrays.toString(st));
+
+            // Clean when idle: the run took shared images of users 0 and 10, it restarts at the next idle moment, the
+            // VM is up again at once, and user 0's next per-user request needs no switch. Not again.
+            Decoder.sLimits = limits(Long.MAX_VALUE / 4, Integer.MAX_VALUE, 60000);
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.answerPings = true;
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(5);
+            o = new ArrayList<>();
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {87}, 0, true, true, "0/sysui", st, 0, o).join(30000);
+            Thread.sleep(300);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {88}, 10, true, true, "10/sysui", st, 1, o).join(30000);
+            Decoder dd = d;
+            FakeVm vv = vm;
+            int g0 = vm.generation;
+            boolean cleaned = waitFor(() -> dd.idleRestarts()[0] == 1, 5000);
+            boolean warm = waitFor(() -> vv.generation == g0 + 1 && vv.isRunning(), 3000);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {89}, 0, false, true, "0/mp", st, 2, o).join(30000);
+            int after = lastStart();
+            Thread.sleep(300);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {90}, 0, true, true, "0/sysui", st, 3, o).join(30000);
+            Thread.sleep(1500); // idle again, within the gap
+            int cleans = d.idleRestarts()[0];
+            check("restarts: a run with two users' shared images restarts when idle, warm, once",
+                    allOk(java.util.Arrays.copyOf(st, 4)) && cleaned && warm && after == g0 + 1 && d.switches() == 0
+                            && cleans == 1, "cleaned " + cleaned + ", warm " + warm + ", next request in start "
+                            + after + ", switches " + d.switches() + ", clean restarts " + cleans);
+
+            // Recycle: a run that took recycleImages images restarts when idle, even with one user.
+            Decoder.sLimits = limits(Long.MAX_VALUE / 4, 3, 1000);
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.answerPings = true;
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(5);
+            o = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                request(d, GuestLink.OP_THUMBNAIL, new byte[] {(byte) (91 + i)}, 0, false, false, "0/mp", st, i, o)
+                        .join(30000);
+            }
+            Decoder d2 = d;
+            int g1 = vm.generation;
+            boolean recycled = waitFor(() -> d2.idleRestarts()[1] == 1, 5000);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {95}, 0, false, true, "0/mp", st, 4, o).join(30000);
+            check("restarts: a run is recycled when idle after its image limit", allOk(st) && recycled
+                    && d.idleRestarts()[0] == 0 && lastStart() == g1 + 1 && d.switches() == 0, "recycled " + recycled
+                    + ", next request in start " + lastStart() + ", restarts " + java.util.Arrays.toString(
+                    d.idleRestarts()));
+
+            // Recycle by age: one image, then the run grows old.
+            Decoder.sLimits = limits(4000, Integer.MAX_VALUE, 1000);
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.answerPings = true;
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(1);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {96}, 0, false, true, "0/mp", st, 0, o).join(30000);
+            Decoder d3 = d;
+            check("restarts: a run is recycled when idle after its age limit", st[0] == GuestLink.OK
+                    && waitFor(() -> d3.idleRestarts()[1] == 1, 5000), "restarts "
+                    + java.util.Arrays.toString(d.idleRestarts()));
+
+            // Early switch: Files of user 10 opens while the run holds user 0: the switch starts at once, the VM is up
+            // for user 10's first thumbnail, which needs no switch of its own. Not while user 0 waits on a request,
+            // and nothing to do for the run's own user.
+            Decoder.sLimits = NO_IDLE_RESTARTS;
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.answerPings = true;
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(2);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {97}, 0, false, true, "0/mp", st, 0, o).join(30000);
+            d.prepare(0);
+            boolean none = d.earlySwitches() == 0;
+            d.prepare(10);
+            Decoder d4 = d;
+            FakeVm v4 = vm;
+            int g2 = vm.generation;
+            boolean early = waitFor(() -> d4.earlySwitches() == 1 && v4.generation == g2 + 1 && v4.isRunning(), 3000);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {98}, 10, false, true, "10/mp", st, 1, o).join(30000);
+            check("restarts: Files opening for another user switches early, the VM up for its first thumbnail",
+                    allOk(st) && none && early && lastStart() == g2 + 1 && d.switches() == 0, "early " + early
+                            + ", own user none " + none + ", next request in start " + lastStart() + ", switches "
+                            + d.switches());
+
+            vm = new FakeVm();
+            vm.countStarts = true;
+            hold = new HeldChannel(thumbOk(8, 8));
+            vm.script.add(hold);
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(1);
+            p1 = request(d, GuestLink.OP_THUMBNAIL, new byte[] {99}, 0, false, true, "0/mp", st, 0, o);
+            Thread.sleep(50);
+            d.prepare(10);
+            boolean notWhileWaiting = d.earlySwitches() == 0;
+            hold.release.countDown();
+            p1.join(30000);
+            check("restarts: no early switch while another user waits on a request", notWhileWaiting
+                    && st[0] == GuestLink.OK, "early switches " + d.earlySwitches());
+
+            // A run kept for the user Files opened for (its hint): another user's background work waits while that
+            // user browses, a request another user waits on claims the run without a restart.
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(2);
+            o = new ArrayList<>();
+            d.prepare(10);
+            Thread bg = request(d, GuestLink.OP_THUMBNAIL, new byte[] {60}, 0, false, false, "0/scan", st, 0, o);
+            Thread.sleep(50);
+            boolean bgWaited = st[0] == Integer.MIN_VALUE;
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {61}, 10, false, true, "10/mp", st, 1, o).join(30000);
+            bg.join(30000);
+            check("restarts: a run kept for a user's hint is not taken by another user's background work",
+                    allOk(st) && bgWaited && o.equals(java.util.Arrays.asList(1, 0)) && d.earlySwitches() == 0
+                            && d.switches() == 1, "background waited " + bgWaited + ", order " + o + ", switches "
+                            + d.switches());
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.always = thumbOk(8, 8);
+            d = decoder(vm, c);
+            st = unset(1);
+            d.prepare(10);
+            request(d, GuestLink.OP_THUMBNAIL, new byte[] {62}, 0, false, true, "0/mp", st, 0, o).join(30000);
+            check("restarts: a request another user waits on claims a kept run without a restart",
+                    st[0] == GuestLink.OK && d.switches() == 0 && d.earlySwitches() == 0 && vm.stops == 0,
+                    "switches " + d.switches() + ", stops " + vm.stops);
+
+            // Poison: an image alone in the VM when the VM ended on its own is refused at once (nothing sent), for
+            // its own user only: user 10's copy still goes to the VM. With another request in the VM, one end does
+            // not do it.
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.script.add(new DyingChannel(vm, null));
+            vm.always = probeOk();
+            d = decoder(vm, c);
+            byte[] killer = {66, 66, 66};
+            st = unset(3);
+            o = new ArrayList<>();
+            request(d, GuestLink.OP_PROBE, killer, 0, false, true, "0/mp", st, 0, o).join(30000);
+            clock.addAndGet(Decoder.BACKOFF_MIN + 1);
+            int linksBefore = vm.links;
+            long before = System.nanoTime();
+            request(d, GuestLink.OP_PROBE, killer, 0, false, true, "0/mp", st, 1, o).join(30000);
+            long refusedMs = (System.nanoTime() - before) / 1000000;
+            boolean nothingSent = vm.links == linksBefore;
+            request(d, GuestLink.OP_PROBE, killer, 10, false, true, "10/mp", st, 2, o).join(30000);
+            check("restarts: an image that brought the VM down is refused at once, for its own user only",
+                    st[0] == Decoder.UNAVAILABLE && st[1] == Decoder.UNAVAILABLE && nothingSent
+                            && st[2] == GuestLink.OK && d.held() == 0, java.util.Arrays.toString(st) + ", nothing sent "
+                            + nothingSent + ", refused in " + refusedMs + " ms");
+            clock.addAndGet(Decoder.POISON_MILLIS + 1);
+            int[] again = unset(1);
+            request(d, GuestLink.OP_PROBE, killer, 0, false, true, "0/mp", again, 0, o).join(30000);
+            check("restarts: the refusal ends after POISON_MILLIS", again[0] == GuestLink.OK, "status " + again[0]);
+
+            vm = new FakeVm();
+            vm.countStarts = true;
+            vm.lanes = true;
+            java.util.concurrent.CountDownLatch die = new java.util.concurrent.CountDownLatch(1);
+            vm.script.add(new DyingChannel(vm, die));
+            vm.smallScript.add(new DyingChannel(vm, die));
+            vm.always = probeOk();
+            vm.smallAlways = probeOk();
+            d = decoder(vm, c);
+            st = unset(4);
+            o = new ArrayList<>();
+            Thread a1 = request(d, GuestLink.OP_PROBE, big, 0, false, true, "0/a", st, 0, o);
+            Thread a2 = request(d, GuestLink.OP_PROBE, new byte[] {67}, 0, false, true, "0/b", st, 1, o);
+            Thread.sleep(100);
+            die.countDown();
+            a1.join(30000);
+            a2.join(30000);
+            clock.addAndGet(Decoder.BACKOFF_MIN * 4);
+            linksBefore = vm.links + vm.smallLinks;
+            request(d, GuestLink.OP_PROBE, new byte[] {67}, 0, false, true, "0/b", st, 2, o).join(30000);
+            check("restarts: with another request in the VM, one end of the VM refuses nothing",
+                    st[0] == Decoder.UNAVAILABLE && st[1] == Decoder.UNAVAILABLE && st[2] == GuestLink.OK
+                            && vm.links + vm.smallLinks > linksBefore, java.util.Arrays.toString(st));
+
+            // Worker deaths count per owner user: user 0's two strikes make the file INVALID for user 0 only.
+            vm = new FakeVm();
+            d = decoder(vm, c);
+            vm.script.add(new FakeChannel(failure(GuestLink.INTERNAL)));
+            vm.script.add(new FakeChannel(failure(GuestLink.INTERNAL)));
+            vm.script.add(new FakeChannel(failure(GuestLink.INTERNAL)));
+            st = unset(3);
+            request(d, GuestLink.OP_PROBE, new byte[] {68}, 0, false, true, "0/a", st, 0, o).join(30000);
+            request(d, GuestLink.OP_PROBE, new byte[] {68}, 0, false, true, "0/a", st, 1, o).join(30000);
+            request(d, GuestLink.OP_PROBE, new byte[] {68}, 10, false, true, "10/a", st, 2, o).join(30000);
+            check("restarts: worker strikes count per owner user", st[0] == Decoder.UNAVAILABLE
+                    && st[1] == GuestLink.INVALID && st[2] == Decoder.UNAVAILABLE, java.util.Arrays.toString(st));
+
+            String broken = perUserAfterOther();
+            check("restarts: per-user content never follows another user's image in a VM start", broken == null,
+                    broken == null ? SENT.size() + " requests sent" : broken);
+        } finally {
+            ticker.interrupt();
+            Decoder.sAllSentForTest = null;
+            Decoder.sLimits = Decoder.DEFAULT_LIMITS;
+        }
     }
 
     static void decoderChecks() throws Exception {
@@ -1148,20 +1896,48 @@ public final class HostChecks {
         check("decoder: a dead kept link is tried once more", r.status == GuestLink.OK && vm.links == 2 && vm.drops == 1
                 && vm.stops == 0 && d.held() == 0, "status " + r.status + ", links " + vm.links + ", stops " + vm.stops);
 
-        // A fresh connection that breaks: the VM is stopped and the file gets a strike, twice is INVALID, cached.
+        // A fresh connection that breaks: the VM is stopped and the image is refused at once for a while (nothing
+        // sent), alone in the VM. A failure of the VM is no verdict on the file: a second break after that time is
+        // refused for that time again, never a lasting INVALID, and once it is over the file is sent again.
         vm = new FakeVm();
         vm.always = new byte[0];
         d = new Decoder(vm, c);
         byte[] file = {4, 5, 6};
         Decoder.Request r1 = probe(d, file, "a");
         clock.addAndGet(Decoder.BACKOFF_MIN + 1);
-        vm.always = new byte[0];
+        int linksPoisoned = vm.links;
         Decoder.Request r2 = probe(d, file, "a");
+        boolean refusedAtOnce = r2.status == Decoder.UNAVAILABLE && vm.links == linksPoisoned;
+        clock.addAndGet(Decoder.POISON_MILLIS + 1);
+        Decoder.Request r2b = probe(d, file, "a");
         int linksBefore = vm.links;
         Decoder.Request r3 = probe(d, file, "a");
-        check("decoder: a broken fresh link twice is a cached INVALID", r1.status == Decoder.UNAVAILABLE
-                && r2.status == GuestLink.INVALID && r3.status == GuestLink.INVALID && vm.links == linksBefore
-                && vm.stops >= 2 && d.held() == 0, r1.status + " " + r2.status + " " + r3.status + ", stops " + vm.stops);
+        boolean refusedAgain = r3.status == Decoder.UNAVAILABLE && vm.links == linksBefore;
+        clock.addAndGet(Decoder.POISON_MILLIS + 1);
+        vm.always = probeOk();
+        Decoder.Request r4 = probe(d, file, "a");
+        check("decoder: a broken fresh link is refused at once for a while, never a lasting verdict on the file",
+                r1.status == Decoder.UNAVAILABLE && refusedAtOnce && r2b.status == Decoder.UNAVAILABLE && refusedAgain
+                        && r4.status == GuestLink.OK && vm.stops >= 2 && d.held() == 0,
+                r1.status + " " + r2.status + " (at once " + refusedAtOnce + ") " + r2b.status + " " + r3.status
+                        + " (at once " + refusedAgain + ") " + r4.status + ", stops " + vm.stops);
+
+        // A worker that died on the file (a strike) and a VM that ended during it: one of each is no INVALID. The
+        // VM's end refuses the image for its while, then the file is sent again.
+        vm = new FakeVm();
+        d = new Decoder(vm, c);
+        byte[] mixed = {4, 5, 7};
+        vm.script.add(new FakeChannel(failure(GuestLink.INTERNAL)));
+        Decoder.Request m1 = probe(d, mixed, "a");
+        vm.script.add(new DyingChannel(vm, null));
+        clock.addAndGet(Decoder.BACKOFF_MIN * 4);
+        Decoder.Request m2 = probe(d, mixed, "a");
+        clock.addAndGet(Decoder.POISON_MILLIS + 1);
+        vm.always = probeOk();
+        Decoder.Request m3 = probe(d, mixed, "a");
+        check("decoder: a worker's death and the VM's end on one file are no INVALID",
+                m1.status == Decoder.UNAVAILABLE && m2.status == Decoder.UNAVAILABLE && m3.status == GuestLink.OK
+                        && d.held() == 0, m1.status + " " + m2.status + " " + m3.status);
 
         // Workers that died (INTERNAL) twice: a strike each, INVALID. BUSY twice: never a strike.
         vm = new FakeVm();
@@ -1248,7 +2024,7 @@ public final class HostChecks {
         d = new Decoder(vm, c);
         byte[] marker = "LKscanmarker".getBytes();
         Decoder.Request hookRun = d.run(new Decoder.Request(GuestLink.OP_HOOK, 6, 0, marker, marker.length, 0,
-                "selftest", true, FAR));
+                "selftest", true, FAR).forUser(0));
         byte[] sentBytes = hookSent.toByteArray();
         check("decoder: a hook sends its input", hookRun.status == GuestLink.OK
                 && new String(sentBytes, java.nio.charset.StandardCharsets.ISO_8859_1).contains("LKscanmarker"),
@@ -1408,7 +2184,7 @@ public final class HostChecks {
         });
         giveUp.start();
         Decoder.Request quick = d.run(new Decoder.Request(GuestLink.OP_PROBE, 0, 0, lf, lf.length, lf.length, "a",
-                false, clock.get() + 5));
+                false, clock.get() + 5).forUser(0));
         giveUp.join();
         Thread.sleep(300); // the worker thread settles the answer
         Decoder.Request again = probe(d, lf, "a");
@@ -1943,6 +2719,11 @@ public final class HostChecks {
         rawCameraChecks();
         cacheChecks();
         decoderChecks();
+        userChecks();
+        restartChecks();
+        IsolationChecks.run();
+        OwnerChecks.run();
+        TurnChecks.run();
         System.out.println("DONE pass=" + sPass + " fail=" + sFail + " in " + (System.nanoTime() - T0) / 1000000
                 + " ms");
         System.exit(sFail == 0 ? 0 : 1);

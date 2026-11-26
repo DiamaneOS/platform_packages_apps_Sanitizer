@@ -23,6 +23,7 @@ import android.os.IBinder;
 import android.os.Process;
 import android.os.SystemClock;
 import android.os.UserHandle;
+import android.os.UserManager;
 import android.util.Log;
 
 import de.diamaneos.sanitizer.decode.AppImageFiles;
@@ -52,6 +53,10 @@ import java.util.concurrent.TimeoutException;
  * DECODE permission (signature or privileged, allowlisted) and must be on the application's own list. The service
  * reads the caller's file as opaque bytes and hands it to the VM: it never parses it. Every failure answers
  * STATUS_UNAVAILABLE or a VM status, so callers fail closed. There is no setting or flag that turns any of this off.
+ *
+ * <p>Every request is of one Android user, its owner user ({@link #ownerUser}), and is shared or per-user content
+ * ({@link #shared}), as Android decodes it: the VM holds per-user content of one user at a time, shared images go
+ * into any VM, and answers and decoded thumbnails are kept per owner user (Decoder, ResultCache, the handles here).
  */
 public final class DecodeService extends Service {
     private static final String TAG = "DecoderService";
@@ -79,6 +84,8 @@ public final class DecodeService extends Service {
 
     private static final class Held {
         final int uid;
+        final int owner; // the owner user of the image
+        final String budget; // the decoder budget lane its pixels are charged to
         final byte[] pixels;
         final int width, height, stripeRows;
         final long expires;
@@ -86,8 +93,10 @@ public final class DecodeService extends Service {
         byte[] gain;
         int gainWidth, gainHeight, gainStripeRows;
 
-        Held(int uid, byte[] pixels, int width, int height, int stripeRows, long expires) {
+        Held(int uid, int owner, byte[] pixels, int width, int height, int stripeRows, long expires) {
             this.uid = uid;
+            this.owner = owner;
+            this.budget = handleBudget(uid, owner);
             this.pixels = pixels;
             this.width = width;
             this.height = height;
@@ -126,10 +135,16 @@ public final class DecodeService extends Service {
         return false;
     }
 
+    // The system uid is allowed only as the system server's own process: other processes of that uid (Settings and
+    // the rest) use the system server's decode gate, which decides whose image each request is.
     private void checkCaller() {
         enforceCallingPermission(mProvider.callerPermission(), "decode service");
         int uid = Binder.getCallingUid();
-        if (UserHandle.getAppId(uid) == Process.SYSTEM_UID) return;
+        if (UserHandle.getAppId(uid) == Process.SYSTEM_UID) {
+            if (systemServer(uid, Binder.getCallingPid())) return;
+            Log.w(TAG, "refused: uid " + uid + " is not the system server's process");
+            throw new SecurityException("not the system server: use its decode gate");
+        }
         String[] packages = getPackageManager().getPackagesForUid(uid);
         if (packages != null) {
             for (String p : packages) {
@@ -141,6 +156,125 @@ public final class DecodeService extends Service {
         throw new SecurityException("not an allowed caller of the decode service");
     }
 
+    // Callers that ask for the apps of every user: they must name the owner user of each request.
+    private static final String SYSTEMUI = "com.android.systemui";
+    // A launcher hosts the widgets of its user's profiles (a work profile's): it may name a profile of its user.
+    private static final String LAUNCHER = "com.android.launcher3";
+
+    /**
+     * The owner user of a request: the Android user whose image it is (Owners). Anything the caller may not say is
+     * refused: a request whose owner user is not known never reaches the VM. Call on the binder thread.
+     */
+    private int ownerUser(DecodeRequest request) {
+        final int uid = Binder.getCallingUid();
+        final int asked = request != null ? request.ownerUser : IDecodeService.NO_USER;
+        final int forUid = request != null ? request.forUid : -1;
+        try {
+            return Owners.decide(caller(uid), UserHandle.getUserHandleForUid(uid).getIdentifier(), asked, forUid,
+                    mUsers);
+        } catch (Owners.Refused e) {
+            Log.w(TAG, "request refused: uid " + uid + " " + e.getMessage());
+            throw new SecurityException("decode request refused: the caller " + e.getMessage());
+        }
+    }
+
+    /** Whether a request is shared (Owners), decided from the calling process. Call on the binder thread. */
+    private boolean shared(DecodeRequest request) {
+        final int uid = Binder.getCallingUid();
+        final int forUid = request != null ? request.forUid : -1;
+        return Owners.shared(caller(uid), forUid, forUid >= 0 && isSystemUi(forUid));
+    }
+
+    // Who calls: the system server's process, SystemUI of user 0, a launcher, or any other app.
+    private Owners.Caller caller(int uid) {
+        if (UserHandle.getAppId(uid) == Process.SYSTEM_UID && systemServer(uid, Binder.getCallingPid())) {
+            return Owners.Caller.SYSTEM_SERVER;
+        }
+        if (isSystemUi(uid)) return Owners.Caller.SYSTEMUI;
+        if (runs(uid, LAUNCHER)) return Owners.Caller.LAUNCHER;
+        return Owners.Caller.APP;
+    }
+
+    private final Owners.Users mUsers = new Owners.Users() {
+        @Override
+        public int profileParent(int user) {
+            return DecodeService.this.profileParent(user);
+        }
+
+        @Override
+        public boolean actsForAllUsers(int uid) {
+            return checkPermission("android.permission.INTERACT_ACROSS_USERS_FULL", -1, uid)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        }
+
+        @Override
+        public int userOf(int uid) {
+            return UserHandle.getUserHandleForUid(uid).getIdentifier();
+        }
+    };
+
+    // The system server's pid, from its decode gate's provider (which runs only in the system server): the system
+    // uid alone cannot tell the system server from other processes of that uid. Looked up once, at the first call
+    // of the system uid, and kept: the system server's process lives as long as this one.
+    private static final String GATE_AUTHORITY = "de.diamaneos.vmdecode";
+    private volatile int mSystemServerPid = -1;
+
+    private boolean systemServer(int uid, int pid) {
+        if (uid != Process.SYSTEM_UID) return false;
+        int known = mSystemServerPid;
+        if (known <= 0) known = lookUpSystemServer();
+        return known > 0 && pid == known;
+    }
+
+    private synchronized int lookUpSystemServer() {
+        if (mSystemServerPid > 0) return mSystemServerPid;
+        final long identity = Binder.clearCallingIdentity();
+        try {
+            final android.content.pm.ProviderInfo gate = getPackageManager().resolveContentProvider(GATE_AUTHORITY,
+                    0);
+            if (gate == null || gate.applicationInfo == null || gate.applicationInfo.uid != Process.SYSTEM_UID
+                    || !"android".equals(gate.packageName)) {
+                Log.w(TAG, "the system server's decode gate is not there: no process of the system uid is let in");
+                return -1;
+            }
+            final android.os.Bundle reply = getContentResolver().call(
+                    android.net.Uri.parse("content://" + GATE_AUTHORITY), "broker", null, null);
+            final int pid = reply == null ? -1 : reply.getInt("pid", -1);
+            if (pid > 0) mSystemServerPid = pid;
+            return pid;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "the system server's process is not known yet: " + e);
+            return -1;
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    // SystemUI's own uid (user 0): it shows the notifications, clipboard and tiles of every user.
+    private boolean isSystemUi(int uid) {
+        return UserHandle.getUserHandleForUid(uid).getIdentifier() == 0 && runs(uid, SYSTEMUI);
+    }
+
+    private boolean runs(int uid, String pkg) {
+        final String[] packages = getPackageManager().getPackagesForUid(uid);
+        if (packages == null) return false;
+        for (String p : packages) {
+            if (pkg.equals(p)) return true;
+        }
+        return false;
+    }
+
+    // The user a profile belongs to, -1 for a user that is no profile.
+    private int profileParent(int user) {
+        final UserHandle parent = getSystemService(UserManager.class).getProfileParent(UserHandle.of(user));
+        return parent != null && parent.getIdentifier() != user ? parent.getIdentifier() : -1;
+    }
+
+    // The decoder budget lane of decoded thumbnails held for a caller, per owner user.
+    private static String handleBudget(int uid, int owner) {
+        return "uid:" + uid + "/user:" + owner;
+    }
+
     // Reads of caller files run here, so a read that never returns (a stalled FUSE file) costs a reader thread, not a
     // binder thread. Such reads are counted per lane until they end, and capped (Decoder.admit).
     private static final ExecutorService READERS = Executors.newCachedThreadPool(r -> {
@@ -149,16 +283,20 @@ public final class DecodeService extends Service {
         return t;
     });
 
-    private Decoder.Request run(DecodeRequest request, int op, int a, int b) {
-        return run(request, op, a, b, 0, 0, 0);
+    private Decoder.Request run(DecodeRequest request, int owner, int op, int a, int b) {
+        return run(request, owner, op, a, b, 0, 0, 0);
     }
 
-    // c, d, e: a region's width, height and sample size (GuestLink.OP_REGION).
-    private Decoder.Request run(DecodeRequest request, int op, int a, int b, int c, int d, int e) {
+    // owner: the request's owner user (ownerUser). c, d, e: a region's width, height and sample size (OP_REGION).
+    private Decoder.Request run(DecodeRequest request, int owner, int op, int a, int b, int c, int d, int e) {
         boolean waiting = request != null && request.priority == IDecodeService.PRIORITY_USER_WAITING;
         long deadline = SystemClock.uptimeMillis() + (waiting ? USER_WAITING_MILLIS : BACKGROUND_MILLIS);
-        String lane = request != null && request.ownerPackage != null ? request.ownerPackage : "";
-        Decoder.Request failed = new Decoder.Request(op, a, b, null, 0, 0, lane, waiting, deadline);
+        // The fair queue's lane: the package that supplied the bytes, per owner user, so one user's work never takes
+        // the places of the same app in another user.
+        String lane = QuotaLanes.of(owner, request != null ? request.ownerPackage : null,
+                caller(Binder.getCallingUid()) == Owners.Caller.SYSTEM_SERVER, Binder.getCallingUid(),
+                request != null ? request.forUid : -1);
+        Decoder.Request failed = new Decoder.Request(op, a, b, null, 0, 0, lane, waiting, deadline).forUser(owner);
         if (request == null || request.file == null) {
             failed.status = GuestLink.INVALID;
             return failed;
@@ -178,7 +316,8 @@ public final class DecodeService extends Service {
                 return failed;
             }
             Decoder.Request r = new Decoder.Request(op, a, b, in.data, in.len, in.reserved, lane, waiting, deadline);
-            r.user = Binder.getCallingUid() / 100000; // the Android user (UserHandle.PER_USER_RANGE)
+            r.user = owner; // answers are cached per owner user
+            r.shared = shared(request); // per-user content of one user at a time in the VM (Decoder)
             r.source = in.source;
             r.digest = in.digest;
             r.c = c;
@@ -291,9 +430,10 @@ public final class DecodeService extends Service {
         @Override
         public ImageInfo probe(DecodeRequest request) {
             checkCaller();
+            final int owner = ownerUser(request);
             ImageInfo info = new ImageInfo();
             try {
-                Decoder.Request r = DecodeService.this.run(request, GuestLink.OP_PROBE, 0, 0);
+                Decoder.Request r = DecodeService.this.run(request, owner, GuestLink.OP_PROBE, 0, 0);
                 info.status = status(r.status);
                 if (info.status == IDecodeService.STATUS_OK) {
                     info.format = r.answer.format;
@@ -317,8 +457,9 @@ public final class DecodeService extends Service {
         @Override
         public Thumbnail decodeThumbnail(DecodeRequest request, int maxWidth, int maxHeight) {
             checkCaller();
+            final int owner = ownerUser(request);
             try {
-                return thumbnail(request, maxWidth, maxHeight, Binder.getCallingUid());
+                return thumbnail(request, maxWidth, maxHeight, Binder.getCallingUid(), owner);
             } catch (Throwable t) {
                 Log.e(TAG, "decodeThumbnail", t);
                 Thumbnail th = new Thumbnail();
@@ -331,8 +472,9 @@ public final class DecodeService extends Service {
         public Thumbnail decodeRegion(DecodeRequest request, int left, int top, int width, int height,
                 int sampleSize) {
             checkCaller();
+            final int owner = ownerUser(request);
             try {
-                return region(request, left, top, width, height, sampleSize, Binder.getCallingUid());
+                return region(request, left, top, width, height, sampleSize, Binder.getCallingUid(), owner);
             } catch (Throwable t) {
                 Log.e(TAG, "decodeRegion", t);
                 Thumbnail th = new Thumbnail();
@@ -344,8 +486,9 @@ public final class DecodeService extends Service {
         @Override
         public Frames decodeFrames(DecodeRequest request, int maxWidth, int maxHeight) {
             checkCaller();
+            final int owner = ownerUser(request);
             try {
-                return frames(request, maxWidth, maxHeight, Binder.getCallingUid());
+                return frames(request, maxWidth, maxHeight, Binder.getCallingUid(), owner);
             } catch (Throwable t) {
                 Log.e(TAG, "decodeFrames", t);
                 Frames f = new Frames();
@@ -429,40 +572,59 @@ public final class DecodeService extends Service {
         @Override
         public MetadataRecord readMetadata(DecodeRequest request) {
             checkCaller();
+            final int owner = ownerUser(request);
             try {
-                return metadata(DecodeService.this.run(request, GuestLink.OP_METADATA, 0, 0));
+                return metadata(DecodeService.this.run(request, owner, GuestLink.OP_METADATA, 0, 0));
             } catch (Throwable t) {
                 Log.e(TAG, "readMetadata", t);
                 Decoder.Request r = new Decoder.Request(GuestLink.OP_METADATA, 0, 0, null, 0, 0, "", false, 0);
                 return metadata(r);
             }
         }
+
+        @Override
+        public void prepare(DecodeRequest request) {
+            // A hint, one way: the user is the caller's (ownerUser), and shared images need no VM of their own.
+            try {
+                checkCaller();
+                final int owner = ownerUser(request);
+                if (!shared(request)) mDecoder.prepare(owner);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "prepare: " + e.getMessage());
+            } finally {
+                if (request != null && request.file != null) closeQuietly(request); // a hint carries no file
+            }
+        }
     };
 
-    private Thumbnail thumbnail(DecodeRequest request, int maxWidth, int maxHeight, int uid) {
+    private Thumbnail thumbnail(DecodeRequest request, int maxWidth, int maxHeight, int uid, int owner) {
         Thumbnail t = new Thumbnail();
         if (maxWidth < 1 || maxHeight < 1 || maxWidth > GuestLink.MAX_DIMENSION
                 || maxHeight > GuestLink.MAX_DIMENSION) {
             t.status = IDecodeService.STATUS_INVALID;
             return t;
         }
-        return held(run(request, GuestLink.OP_THUMBNAIL, maxWidth, maxHeight), maxWidth, maxHeight, uid);
+        return held(run(request, owner, GuestLink.OP_THUMBNAIL, maxWidth, maxHeight), maxWidth, maxHeight, uid,
+                owner);
     }
 
     // A region of the stored image at full detail (GuestLink.OP_REGION), held and read in stripes like a thumbnail.
-    private Thumbnail region(DecodeRequest request, int left, int top, int width, int height, int sample, int uid) {
+    private Thumbnail region(DecodeRequest request, int left, int top, int width, int height, int sample, int uid,
+            int owner) {
         if (!GuestLink.regionArgsOk(left, top, width, height, sample)) {
             closeQuietly(request);
             Thumbnail t = new Thumbnail();
             t.status = IDecodeService.STATUS_INVALID;
             return t;
         }
-        return held(run(request, GuestLink.OP_REGION, left, top, width, height, sample),
-                GuestLink.regionOut(width, sample), GuestLink.regionOut(height, sample), uid);
+        return held(run(request, owner, GuestLink.OP_REGION, left, top, width, height, sample),
+                GuestLink.regionOut(width, sample), GuestLink.regionOut(height, sample), uid, owner);
     }
 
-    // The answer of a thumbnail or region request behind a handle, checked against its box.
-    private Thumbnail held(Decoder.Request r, int maxWidth, int maxHeight, int uid) {
+    // The answer of a thumbnail or region request behind a handle, checked against its box. A caller holds at most
+    // MAX_HANDLES_PER_UID handles per owner user, charged to a budget of its own per owner user, so one user's images
+    // never take another user's places in a caller that asks for every user.
+    private Thumbnail held(Decoder.Request r, int maxWidth, int maxHeight, int uid, int owner) {
         Thumbnail t = new Thumbnail();
         t.status = status(r.status);
         if (t.status != IDecodeService.STATUS_OK) return t;
@@ -470,9 +632,9 @@ public final class DecodeService extends Service {
         synchronized (mHandles) {
             expire();
             int held = 0;
-            for (Held h : mHandles.values()) if (h.uid == uid) held++;
+            for (Held h : mHandles.values()) if (h.uid == uid && h.owner == owner) held++;
             long bytes = a.pixels.length + (a.gainPixels != null ? a.gainPixels.length : 0);
-            if (held >= MAX_HANDLES_PER_UID || !mDecoder.reserve("uid:" + uid, bytes)) {
+            if (held >= MAX_HANDLES_PER_UID || !mDecoder.reserve(handleBudget(uid, owner), bytes)) {
                 t.status = IDecodeService.STATUS_UNAVAILABLE;
                 return t;
             }
@@ -486,7 +648,7 @@ public final class DecodeService extends Service {
             do {
                 handle = mRandom.nextLong();
             } while (handle == 0 || mHandles.containsKey(handle));
-            Held kept = new Held(uid, a.pixels, a.width, a.height, t.stripeRows,
+            Held kept = new Held(uid, owner, a.pixels, a.width, a.height, t.stripeRows,
                     SystemClock.uptimeMillis() + IDecodeService.HANDLE_TIMEOUT_MILLIS);
             t.gainmapParams = new float[0];
             if (a.gainPixels != null) {
@@ -512,22 +674,22 @@ public final class DecodeService extends Service {
 
     // An animation's frames, held as one tall image (frame after frame) behind a handle, read in stripes like a
     // thumbnail.
-    private Frames frames(DecodeRequest request, int maxWidth, int maxHeight, int uid) {
+    private Frames frames(DecodeRequest request, int maxWidth, int maxHeight, int uid, int owner) {
         Frames f = new Frames();
         if (maxWidth < 1 || maxHeight < 1 || maxWidth > GuestLink.MAX_DIMENSION
                 || maxHeight > GuestLink.MAX_DIMENSION) {
             f.status = IDecodeService.STATUS_INVALID;
             return f;
         }
-        Decoder.Request r = run(request, GuestLink.OP_FRAMES, maxWidth, maxHeight);
+        Decoder.Request r = run(request, owner, GuestLink.OP_FRAMES, maxWidth, maxHeight);
         f.status = status(r.status);
         if (f.status != IDecodeService.STATUS_OK) return f;
         GuestLink.Answer a = r.answer;
         synchronized (mHandles) {
             expire();
             int held = 0;
-            for (Held h : mHandles.values()) if (h.uid == uid) held++;
-            if (held >= MAX_HANDLES_PER_UID || !mDecoder.reserve("uid:" + uid, a.pixels.length)) {
+            for (Held h : mHandles.values()) if (h.uid == uid && h.owner == owner) held++;
+            if (held >= MAX_HANDLES_PER_UID || !mDecoder.reserve(handleBudget(uid, owner), a.pixels.length)) {
                 f.status = IDecodeService.STATUS_UNAVAILABLE;
                 return f;
             }
@@ -542,7 +704,7 @@ public final class DecodeService extends Service {
             do {
                 handle = mRandom.nextLong();
             } while (handle == 0 || mHandles.containsKey(handle));
-            mHandles.put(handle, new Held(uid, a.pixels, a.width, a.height * a.extra, f.stripeRows,
+            mHandles.put(handle, new Held(uid, owner, a.pixels, a.width, a.height * a.extra, f.stripeRows,
                     SystemClock.uptimeMillis() + IDecodeService.HANDLE_TIMEOUT_MILLIS));
             mExpiry.postDelayed(mExpireTask, IDecodeService.HANDLE_TIMEOUT_MILLIS + 100);
             f.handle = handle;
@@ -559,7 +721,7 @@ public final class DecodeService extends Service {
     // With mHandles held.
     private void drop(long handle, Held h) {
         mHandles.remove(handle);
-        mDecoder.release("uid:" + h.uid, h.bytes());
+        mDecoder.release(h.budget, h.bytes());
     }
 
     static MetadataRecord metadata(Decoder.Request r) {
@@ -616,7 +778,7 @@ public final class DecodeService extends Service {
             Held h = it.next().getValue();
             if (h.expires <= now) {
                 it.remove();
-                mDecoder.release("uid:" + h.uid, h.bytes());
+                mDecoder.release(h.budget, h.bytes());
             }
         }
     }

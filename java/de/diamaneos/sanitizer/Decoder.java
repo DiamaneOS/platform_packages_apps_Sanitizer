@@ -42,12 +42,110 @@ import java.util.Map;
  * (seccomp's kill, a crash, the CPU limit) costs no restart: it answers "unavailable", and the same file doing it
  * twice is answered INVALID from then on. A worker stopped for a reason outside the file (the VM's memory, a starved
  * CPU: BUSY) is never counted against the file.
+ *
+ * <p>One user's per-user content in the VM, as Android keeps it: every request names the Android user whose image it
+ * is and whether it is shared or per-user content (DecodeService.shared). Shared images (SystemUI's, the system
+ * server's own: Android decodes them for every user in one process) of every user may share a VM run, as long as it
+ * took no per-user content. Per-user content (MediaProvider of a user, an app of a user, the system server's decodes
+ * for such an app: Android decodes it in that user's processes) of a user only goes into a run that has held nothing
+ * of another user since its start, shared images included, and once a run took per-user content of a user, it takes
+ * nothing of another user any more, shared images included, until it ends: a VM that turned hostile on a user's file
+ * could put that file into any later reply. Otherwise the requests in the VM finish, the VM stops (its memory goes
+ * back to the pool, which zeroes it) and a fresh one starts. Requests a user waits on go first, in the order they
+ * came, and a switch for them happens at once. Background work of a user the run may not take waits and is batched:
+ * it gets the VM once the run's user has been idle for {@link #IDLE_SWITCH_MILLIS}, and a turn of its own once it
+ * waited {@link #BACKGROUND_SWITCH_MILLIS}, even while users keep requests they wait on queued: a target, not counting
+ * the wait for requests in the VM, the VM's stop and its start. Nothing is turned away for a switch: a
+ * request only ends unanswered when its own deadline passes. Where a request meets the VM (bind), each VM start is
+ * checked again for its whole life, whatever the queue did. Answers are cached per owner user, shared ones too.
+ *
+ * <p>Restarts are kept out of the way: while a user's per-user requests come (browsing), another user's shared images
+ * wait until they pause ({@link #HOLD_PAUSE_MILLIS}, at most {@link #HOLD_MAX_MILLIS}, and the hold itself never longer
+ * than {@link #HOLD_LIMIT_MILLIS}). After the hold, a run that took per-user content of another user ends first (once
+ * the requests in it are done), and the held shared images get a fresh run and a turn before anything else. A run that
+ * took images of two users restarts at the next idle moment ({@link #IDLE_RESTART_MILLIS} without requests), and so
+ * does a run that is old or took many images (recycled), at most once per {@link Limits#idleRestartGapMillis}. Files or
+ * the photo picker opening for a user the run may not take starts the switch at once ({@link #prepare}). The VM starts
+ * again right after such a restart, so the next request finds it up.
+ *
+ * <p>An image whose decode brought the VM down (it died, or stopped answering) is refused at once for
+ * {@link #POISON_MILLIS}, per owner user, when it was alone in the VM, or when it was there at two such ends. Such an
+ * end is never counted as a worker's death on the file: only those make a lasting INVALID.
  */
 final class Decoder implements GuestLink.Budget {
     private static final String TAG = "DecoderService";
     private static final String TAG_TIMING = "DecoderTiming";
     // A line per request (lane, queue wait, VM time, status): set on debuggable builds by the application.
     static volatile boolean sTimingLog;
+    // The VM's users: every switch and VM start with its user, always. On debuggable builds also a line per request
+    // (its user, VM start, wait and time), set by the application, for the release suite's proof that no two users'
+    // images meet in one VM start.
+    static final String TAG_USERS = "DecoderUsers";
+    static volatile boolean sUserLog;
+    // Host checks only: told the VM start and the user of every request sent to the VM.
+    static volatile java.util.function.BiConsumer<Integer, Integer> sSentForTest;
+    // Host checks only: told the VM start and every request sent to the VM, shared ones too, in the order sent.
+    static volatile java.util.function.BiConsumer<Integer, Request> sAllSentForTest;
+
+    /** A request whose owner user is not known (IDecodeService.NO_USER): refused, never sent to the VM. */
+    static final int NO_USER = -10000;
+    /** Work with no user's image (a ping, the service's own test images): it may run in any user's VM. */
+    static final int ANY_USER = Scheduler.ANY_USER;
+
+    // Background work of a user not in the VM gets it once the VM's user was idle this long. Once it waited
+    // BACKGROUND_SWITCH_MILLIS it gets a turn of its own, at most one such turn per BACKGROUND_SWITCH_MILLIS: a
+    // scheduling target that does not count the wait for requests in the VM, the VM's stop and its start.
+    static final long IDLE_SWITCH_MILLIS = 1500;
+    static final long BACKGROUND_SWITCH_MILLIS = 15000;
+    // While the run's user browses (its per-user requests come), another user's shared image waits for a pause this
+    // long, at most HOLD_MAX_MILLIS: a notification's images have 2 s in all (the client's ImageBudget).
+    static final long HOLD_PAUSE_MILLIS = 1500;
+    static final long HOLD_MAX_MILLIS = 1500;
+    // And the hold never lasts longer than this from the image's first queue, also across a restart. A limit on the
+    // hold only: a run that took the browsing user's per-user content ends first, after the requests in it (a long
+    // decode included), and the VM's stop and start come on top.
+    static final long HOLD_LIMIT_MILLIS = 4000;
+    // A turn (after a restart for them, these requests go before anything else): at most this many requests.
+    static final int TURN_REQUESTS = 8;
+    // An idle moment: no request for this long and none queued. A run that took images of two users, or a recycled
+    // one, restarts then.
+    static final long IDLE_RESTART_MILLIS = 3000;
+    // An early switch (prepare) at most this often.
+    static final long EARLY_SWITCH_GAP_MILLIS = 5000;
+    // How long a VM's end is awaited after a connection broke on its own: a dead VM is told within milliseconds.
+    static final long END_WAIT_MILLIS = 500;
+    // An image that brought the VM down is refused at once this long, per owner user, at most POISON_PER_USER of them.
+    static final long POISON_MILLIS = 30L * 60 * 1000;
+    static final int POISON_PER_USER = 32;
+
+    /** Limits of the idle restarts: fixed on user builds, lowered by a test on debuggable builds (DebugBuild). */
+    interface Limits {
+        /** A run this old is recycled at the next idle moment. */
+        long recycleAgeMillis();
+
+        /** A run that took this many images is recycled at the next idle moment. */
+        int recycleImages();
+
+        /** At most one restart when idle (to clean or to recycle) this often. */
+        long idleRestartGapMillis();
+    }
+
+    static final Limits DEFAULT_LIMITS = new Limits() {
+        @Override public long recycleAgeMillis() {
+            return 3L * 60 * 60 * 1000;
+        }
+
+        @Override public int recycleImages() {
+            return 2000;
+        }
+
+        @Override public long idleRestartGapMillis() {
+            return 20000;
+        }
+    };
+    static volatile Limits sLimits = DEFAULT_LIMITS;
+    // A lane thread waiting for work looks at deadlines and waiting times again after this long.
+    private static final long LOOK_AGAIN_MILLIS = 200;
 
     /** Not a VM status: the VM could not answer in time, try again later. */
     static final int UNAVAILABLE = -1;
@@ -107,6 +205,12 @@ final class Decoder implements GuestLink.Budget {
 
         /** Debuggable builds only: a test holds the VM down (stopped, no start) for now. */
         boolean heldDown();
+
+        /**
+         * Whether that VM start ended on its own (it crashed, its kernel panicked), not stopped by this service.
+         * Waits up to {@code waitMillis} for an end not told yet.
+         */
+        boolean endedOnItsOwn(int generation, long waitMillis);
     }
 
     /** A regular file streamed to the VM in pieces: what was sent is hashed as it goes. */
@@ -129,6 +233,7 @@ final class Decoder implements GuestLink.Budget {
     private final Map<String, Integer> mActive = new HashMap<>();
     private final Map<String, Integer> mStuck = new HashMap<>();
     private int mStuckTotal;
+    // Per owner user and file: one user's strikes never count for another's copy of the file.
     private final Map<String, Integer> mStrikes = new LinkedHashMap<String, Integer>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
@@ -143,6 +248,47 @@ final class Decoder implements GuestLink.Budget {
     private long mBackoff = BACKOFF_MIN; // guarded by mStartLock, like mNextStart
     private long mNextStart;
 
+    // The VM's run (from one restart to the next), guarded by mUsers. Lane threads wait on mUsers for work they may take.
+    private final Object mUsers = new Object();
+    private final java.util.concurrent.atomic.AtomicLong mSeq = new java.util.concurrent.atomic.AtomicLong();
+    private int mVmUser = ANY_USER; // whose per-user content the run holds or is kept for, ANY_USER for nobody yet
+    private boolean mVmHeld; // the run took per-user content of mVmUser: until then another user's may claim it
+    // Every user whose image the run took, shared ones too: per-user content of a user goes only into a run of its own.
+    private final java.util.TreeSet<Integer> mRunUsers = new java.util.TreeSet<>();
+    private int mRunImages;
+    private long mRunSince;
+    private boolean mRestart; // a restart is decided: it waits for the requests in the VM
+    private int mRestartTo = ANY_USER; // the user of the run after it
+    private String mRestartKind = "";
+    private boolean mSwitching; // a lane thread stops the VM for the restart
+    private int mInVm; // requests a lane thread took and has not finished
+    private int mInVmPerUser; // of them, per-user content (of the run's user)
+    private long mLastUserWork; // when the run's user last had a per-user request taken or finished
+    private long mRunServedAt = -1; // when the run first answered a per-user request of its user, -1 before
+    private long mLastActivity; // when a request of any user last came, was taken or finished
+    private long mLastIdleRestart;
+    private long mLastEarly;
+    private long mSwitchStarted = -1; // when the last switch was decided, -1 once its first answer came
+    private int mSwitches, mCleans, mRecycles, mEarly;
+    // A turn: the requests a restart was for go into the fresh run before anything else, so none of them is passed
+    // over by another switch. Shared images of any user (mTurnShared), or requests of mTurnUser, that came no later
+    // than mTurnSeq. Planned with the restart (mTurnPending), under way from its end until none of them is queued.
+    private boolean mTurnPending;
+    private boolean mTurn;
+    private boolean mTurnShared;
+    private int mTurnUser = ANY_USER;
+    private long mTurnSeq;
+    private long mLastBackgroundTurn = Long.MIN_VALUE / 2; // when the last turn for aged background work was decided
+    // Where requests meet the VM: the VM start (generation), the user whose per-user content it holds, and every user
+    // whose image it got. And the requests in it now: one alone there when the VM went down is its likely cause.
+    private int mBoundGeneration = -1;
+    private int mBoundUser = ANY_USER;
+    private final java.util.TreeSet<Integer> mBoundUsers = new java.util.TreeSet<>();
+    private final java.util.ArrayList<Request> mInFlight = new java.util.ArrayList<>();
+    private int mBoundRequests;
+    // Images that brought the VM down, per owner user: digest to {ends seen, refused until}. Access ordered, bounded.
+    private final Map<Integer, LinkedHashMap<String, long[]>> mPoison = new HashMap<>();
+
     Decoder(Vm vm) {
         this(vm, SystemClock::uptimeMillis);
     }
@@ -151,6 +297,12 @@ final class Decoder implements GuestLink.Budget {
     Decoder(Vm vm, Scheduler.Clock clock) {
         mVm = vm;
         mClock = clock;
+        long now = clock.now();
+        mLastUserWork = now;
+        mLastActivity = now;
+        mRunSince = now;
+        mLastIdleRestart = now - sLimits.idleRestartGapMillis();
+        mLastEarly = now - EARLY_SWITCH_GAP_MILLIS;
         Thread t = new Thread(() -> loop(mScheduler, false), "decoder-vm");
         t.setDaemon(true);
         t.start();
@@ -233,8 +385,49 @@ final class Decoder implements GuestLink.Budget {
 
     /** Starts the VM in the background, so the first request does not wait for it. */
     void warmUp() {
-        mScheduler.offer(new Request(GuestLink.OP_PING, 0, 0, null, 0, 0, "", false,
-                mClock.now() + CALL_BUDGET_MILLIS));
+        Request ping = new Request(GuestLink.OP_PING, 0, 0, null, 0, 0, "", false, mClock.now() + CALL_BUDGET_MILLIS);
+        ping.user = ANY_USER;
+        offer(mScheduler, ping);
+    }
+
+    /** VM starts for a switch of user since this decoder began. */
+    int switches() {
+        synchronized (mUsers) {
+            return mSwitches;
+        }
+    }
+
+    /** Restarts when idle since this decoder began: [0] runs that took images of two users, [1] recycled runs. */
+    int[] idleRestarts() {
+        synchronized (mUsers) {
+            return new int[] {mCleans, mRecycles};
+        }
+    }
+
+    /** Early switches (prepare) since this decoder began. */
+    int earlySwitches() {
+        synchronized (mUsers) {
+            return mEarly;
+        }
+    }
+
+    /** The user whose images the VM holds, ANY_USER while it held none. */
+    int vmUser() {
+        synchronized (mUsers) {
+            return mVmUser;
+        }
+    }
+
+    private boolean offer(Scheduler queue, Request r) {
+        r.queuedAt = mClock.now();
+        if (r.mFirstQueuedAt == 0) r.mFirstQueuedAt = r.queuedAt;
+        if (r.seq == 0) r.seq = mSeq.incrementAndGet(); // a request sent on keeps its place in the order
+        boolean in = queue.offer(r);
+        synchronized (mUsers) {
+            if (r.user != ANY_USER) mLastActivity = r.queuedAt;
+            mUsers.notifyAll();
+        }
+        return in;
     }
 
     /** One request to the VM, with its answer once done. */
@@ -242,8 +435,14 @@ final class Decoder implements GuestLink.Budget {
         final int op, a, b;
         int c, d, e; // a region's width, height and sample size (GuestLink.OP_REGION), else 0
         volatile byte[] file; // dropped with its budget once the VM's big lane replies
-        int user; // the calling Android user: answers are cached per user (ResultCache)
-        long queuedAt; // when it was queued, for the timing log
+        // user (Scheduler.Job): the Android user whose image this is. Answers are cached per user (ResultCache).
+        private boolean mInVm; // counted in Decoder.mInVm while a lane thread has it
+        private int mSentTo = -1; // the VM start it was last sent to, -1 while never sent
+        private long mFirstQueuedAt; // when it was first queued: a small-lane request goes on to the big lane
+        private boolean mCounted; // counted in the run's images
+        private boolean mOverlap; // another request was in the VM with it
+        private String mRunBefore = "[]"; // the users whose images its VM start held when it was sent
+        volatile boolean vmDown; // the VM went down (ended on its own, or stopped answering) during it: no strike
         Object cacheKey; // the result cache's key and the file's digest, set when the request is not a ping
         String digestHex;
         volatile boolean bigLane; // the small lane sent it on: it goes to the big lane
@@ -261,12 +460,30 @@ final class Decoder implements GuestLink.Budget {
         Request(int op, int a, int b, byte[] file, int len, long reserved, String lane, boolean userWaiting,
                 long deadline) {
             super(lane, userWaiting, deadline);
+            this.user = NO_USER; // set by whoever makes it: a request of no known user is refused
             this.op = op;
             this.a = a;
             this.b = b;
             this.file = file;
             this.len = len;
             this.mInput = reserved;
+        }
+
+        /** The VM start it was last sent to, -1 while never sent. */
+        int sentTo() {
+            return mSentTo;
+        }
+
+        /** Sets whose image this is (Scheduler.Job.user) and returns the request. */
+        Request forUser(int owner) {
+            user = owner;
+            return this;
+        }
+
+        /** Marks it shared, not per-user content (Scheduler.Job.shared), and returns the request. */
+        Request sharedImage() {
+            shared = true;
+            return this;
         }
 
         /** The budget held for the input, taken once: the caller gives it back. */
@@ -288,6 +505,13 @@ final class Decoder implements GuestLink.Budget {
      * by the worker thread, exactly once.
      */
     Request run(Request r) {
+        if (r.user == NO_USER || r.user < ANY_USER) {
+            // Whose image this is was not said: never cached, never sent to the VM.
+            Log.w(TAG, "request with no owner user refused");
+            release(r.lane, r.takeInput());
+            closeSource(r);
+            return r;
+        }
         String digest = null;
         Object key = null;
         if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK) {
@@ -304,12 +528,17 @@ final class Decoder implements GuestLink.Budget {
                 r.status = hit.status;
                 return r;
             }
+            if (poisoned(r.user, digest)) {
+                // It brought the VM down a short while ago: "unavailable" at once, nothing sent.
+                release(r.lane, r.takeInput());
+                closeSource(r);
+                return r;
+            }
         }
-        r.queuedAt = mClock.now();
         // Animations always take the big lane (the small lane answers them BIG_LANE).
         boolean small = mVm.lanes() && r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK
                 && r.op != GuestLink.OP_FRAMES && r.source == null && r.len <= GuestLink.SMALL_INPUT_BYTES;
-        if (!(small ? mSmall : mScheduler).offer(r)) {
+        if (!offer(small ? mSmall : mScheduler, r)) {
             release(r.lane, r.takeInput());
             closeSource(r);
             return r;
@@ -323,27 +552,34 @@ final class Decoder implements GuestLink.Budget {
         if (done) return r;
         // Given up: the caller gets UNAVAILABLE and nothing it could read half written. The worker thread may still
         // finish the request, and its answer is cached then (settle).
-        return new Request(r.op, r.a, r.b, null, r.len, 0, r.lane, r.userWaiting, r.deadline);
+        Request late = new Request(r.op, r.a, r.b, null, r.len, 0, r.lane, r.userWaiting, r.deadline);
+        late.user = r.user;
+        late.shared = r.shared;
+        return late;
     }
 
     // When the VM is done with a request, whether its caller still waits or not: a late answer is cached, so the next
     // request for the file finds it instead of doing the work again. A streamed file is cached only when what was sent
     // is what was hashed before: a file that changed in between gets its answer, never under the old content's key.
+    // A failure is counted where it belongs: a worker that died on the file is a strike against the file (twice is a
+    // cached INVALID), a VM that went down during it says nothing sure about the file and only refuses the image for
+    // POISON_MILLIS (poison), never for longer.
     private void settle(Request r) {
         if (r.cacheKey == null) return;
         boolean sameFile = r.source == null || java.util.Arrays.equals(r.digest, r.sentDigest);
         if (r.answer != null && r.status != UNAVAILABLE && sameFile) {
             mCache.put(r.cacheKey, r.answer);
         } else if (r.died && sameFile) {
-            strike(r.digestHex, r.cacheKey, r);
+            if (r.vmDown) poison(r); else strike(r.digestHex, r.cacheKey, r);
         }
     }
 
     private void strike(String digest, Object key, Request r) {
         int n;
+        String k = r.user + ":" + digest;
         synchronized (mStrikes) {
-            n = mStrikes.getOrDefault(digest, 0) + 1;
-            mStrikes.put(digest, n);
+            n = mStrikes.getOrDefault(k, 0) + 1;
+            mStrikes.put(k, n);
         }
         if (n >= STRIKES) {
             // Twice now: not bad luck but the file. Answered INVALID and remembered.
@@ -355,15 +591,60 @@ final class Decoder implements GuestLink.Budget {
         }
     }
 
+    // The VM went down during this request: alone in the VM, its image is refused at once from now on, for
+    // POISON_MILLIS. With other requests in the VM it counts once, and a second such end makes it so.
+    private void poison(Request r) {
+        long now = mClock.now();
+        long[] e;
+        synchronized (mPoison) {
+            LinkedHashMap<String, long[]> own = mPoison.computeIfAbsent(r.user, u ->
+                    new LinkedHashMap<String, long[]>(16, 0.75f, true) {
+                        @Override
+                        protected boolean removeEldestEntry(Map.Entry<String, long[]> eldest) {
+                            return size() > POISON_PER_USER;
+                        }
+                    });
+            e = own.get(r.digestHex);
+            if (e == null || e[1] <= now) {
+                e = new long[] {0, 0, 0};
+                own.put(r.digestHex, e);
+            }
+            e[0] += r.mOverlap ? 1 : 2;
+            e[1] = now + POISON_MILLIS; // [2]: whether a refusal was logged
+        }
+        Log.w(TAG_USERS, "the VM went down during a request of user " + r.user + " in VM start " + r.mSentTo
+                + (e[0] >= 2 ? ": the image is refused at once for " + POISON_MILLIS / 60000 + " min"
+                        : ", other requests were in the VM: counted once"));
+    }
+
+    // Whether this user's image brought the VM down lately. Only that user's own list is looked at.
+    private boolean poisoned(int user, String digest) {
+        long now = mClock.now();
+        boolean first;
+        synchronized (mPoison) {
+            LinkedHashMap<String, long[]> own = mPoison.get(user);
+            long[] e = own != null ? own.get(digest) : null;
+            if (e == null) return false;
+            if (e[1] <= now) {
+                own.remove(digest);
+                return false;
+            }
+            if (e[0] < 2) return false;
+            first = e[2] == 0;
+            e[2] = 1;
+        }
+        if (first) Log.i(TAG_USERS, "an image of user " + user + " refused at once: it brought the VM down");
+        return true;
+    }
+
     private void loop(Scheduler queue, boolean small) {
         for (;;) {
-            Scheduler.Job job;
+            Request r;
             try {
-                job = queue.take();
+                r = take(queue);
             } catch (InterruptedException e) {
                 return;
             }
-            Request r = (Request) job;
             long started = mClock.now();
             try {
                 if (r.deadline > started) handle(r, small);
@@ -379,12 +660,12 @@ final class Decoder implements GuestLink.Budget {
                             + r.userWaiting + " bytes " + r.len + " wait " + (started - r.queuedAt) + " ms vm "
                             + (mClock.now() - started) + " ms status " + r.status + (r.bigLane ? " to big lane" : ""));
                 }
+                done(r, started);
                 boolean onward = false;
                 if (r.bigLane) {
                     // The small lane found it too large: on to the big lane, input and all, still waited on.
                     r.bigLane = false;
-                    r.queuedAt = mClock.now();
-                    onward = mScheduler.offer(r);
+                    onward = offer(mScheduler, r);
                     if (!onward) r.status = UNAVAILABLE;
                 }
                 if (!onward) {
@@ -455,6 +736,7 @@ final class Decoder implements GuestLink.Budget {
         }
         for (int attempt = 0; ; attempt++) {
             GuestLink link;
+            boolean up = mVm.isRunning();
             try {
                 link = mVm.link(small, mClock.now() + LINK_BUDGET_MILLIS);
             } catch (IOException e) {
@@ -463,9 +745,20 @@ final class Decoder implements GuestLink.Budget {
                 backOff();
                 return;
             }
+            int generation = mVm.generation();
+            java.util.function.BiConsumer<Integer, Integer> watch = sSentForTest;
+            if (!bind(r, generation, up)) {
+                // A VM start that held another user's image: refused here, whatever the queue did, and that VM goes.
+                r.status = UNAVAILABLE;
+                mVm.stop();
+                return;
+            }
+            r.mSentTo = generation;
+            if (watch != null) watch.accept(generation, r.shared ? ANY_USER : r.user);
+            java.util.function.BiConsumer<Integer, Request> all = sAllSentForTest;
+            if (all != null) all.accept(generation, r);
             // The call's budget starts once the link is up: a slow VM start never eats into the decode's time.
             long budget = mClock.now() + CALL_BUDGET_MILLIS;
-            int generation = mVm.generation();
             boolean reused = mVm.lastLinkReused(small);
             // The big lane's reply ends the input's use: no second attempt follows. A small-lane reply may still send
             // the request on to the big lane, so its (small) input stays until the request ends.
@@ -510,6 +803,17 @@ final class Decoder implements GuestLink.Budget {
                 r.status = UNAVAILABLE;
                 return;
             } catch (IOException e) {
+                if (!link.timedOut() && mVm.endedOnItsOwn(generation, END_WAIT_MILLIS)) {
+                    // The VM itself ended (a crash, a kernel panic) while it had this request: no answer, and the
+                    // file counts against itself (settle, poison).
+                    Log.w(TAG, "VM ended on its own during a request: " + e.getMessage());
+                    r.status = UNAVAILABLE;
+                    r.died = r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK;
+                    r.vmDown = r.died;
+                    mVm.stop();
+                    backOff();
+                    return;
+                }
                 if (mVm.generation() != generation || !mVm.isRunning()) {
                     // Another request stopped the VM meanwhile: this one only lost its connection. No strike.
                     r.status = UNAVAILABLE;
@@ -538,10 +842,492 @@ final class Decoder implements GuestLink.Budget {
                 Log.w(TAG, "VM link broken: " + e.getMessage());
                 r.status = UNAVAILABLE;
                 r.died = r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK;
+                r.vmDown = r.died;
                 mVm.stop();
                 backOff();
                 return;
             }
+        }
+    }
+
+    // --- One user in the VM -----------------------------------------------------------------------------------------
+
+    private static final String SWITCH = "switch";
+    private static final String SHARED = "switch for shared images";
+    private static final String EARLY = "early switch";
+    private static final String CLEAN = "clean restart";
+    private static final String RECYCLE = "recycle restart";
+
+    /**
+     * Per-user content of this user follows soon: Files or the photo picker opened a view of it. When the run may not
+     * take it, and no other user waits on a request, the switch starts now instead of at the first thumbnail, and
+     * the VM starts again at once. Otherwise the user's browsing begins here: other users' shared images wait for a
+     * pause. At most once per EARLY_SWITCH_GAP_MILLIS.
+     */
+    void prepare(int user) {
+        if (user < 0) return;
+        synchronized (mUsers) {
+            long now = mClock.now();
+            if (runOnly(user) && (!mVmHeld || mVmUser == user)) {
+                mVmUser = user; // kept for this user: other users' shared images wait while it browses
+                mLastUserWork = now;
+                return;
+            }
+            if (mRestart || mTurn || now - mLastEarly < EARLY_SWITCH_GAP_MILLIS || othersWaiting(user, now)) return;
+            mLastEarly = now;
+            startRestart(user, EARLY, "Files or the photo picker of user " + user + " opened", now);
+            mUsers.notifyAll();
+        }
+    }
+
+    /**
+     * The next request this lane may hand to the VM, waiting for one (mayRun). A request whose deadline passed is
+     * handed out too, of any user: it is answered "unavailable" and never runs. A restart waits here until the
+     * requests in the VM are done, then one lane thread stops the VM.
+     */
+    private Request take(Scheduler queue) throws InterruptedException {
+        for (;;) {
+            int from;
+            int to;
+            String kind;
+            String held;
+            synchronized (mUsers) {
+                final long now = mClock.now();
+                Scheduler.Job expired = queue.pollExpired(now);
+                if (expired != null) return (Request) expired;
+                if (mTurn && !turnLeft(now)) mTurn = false;
+                if (!mRestart && !mTurn) decide(now);
+                if (!mRestart) {
+                    final long ownFirst = ownFirstSeq(now);
+                    final boolean browsing = mVmUser != ANY_USER
+                            && (ownFirst != Long.MAX_VALUE || now - mLastUserWork < HOLD_PAUSE_MILLIS);
+                    if (!mTurn) sharedAfterHold(now, browsing, ownFirst);
+                    Scheduler.Job j = mRestart ? null
+                            : queue.poll(x -> mayRun((Request) x, now, browsing, ownFirst));
+                    if (j != null) {
+                        Request r = (Request) j;
+                        took(r, now);
+                        return r;
+                    }
+                    if (!mRestart && !idleRestart(now)) {
+                        mUsers.wait(LOOK_AGAIN_MILLIS);
+                        continue;
+                    }
+                }
+                if (mInVm > 0 || mSwitching) {
+                    mUsers.wait(LOOK_AGAIN_MILLIS);
+                    continue;
+                }
+                // Nothing in the VM now: this thread stops the VM, outside the lock.
+                mSwitching = true;
+                from = mVmUser;
+                to = mRestartTo;
+                kind = mRestartKind;
+                held = mRunUsers.toString();
+            }
+            long stopStarted = mClock.now();
+            boolean wasRunning = mVm.isRunning();
+            if (wasRunning) mVm.stop();
+            long stopped = mClock.now();
+            synchronized (mUsers) {
+                mVmUser = to;
+                mVmHeld = false;
+                mRunServedAt = -1;
+                mRunUsers.clear();
+                mRunImages = 0;
+                mRunSince = stopped;
+                mRestart = false;
+                mSwitching = false;
+                mTurn = mTurnPending;
+                mTurnPending = false;
+                if (kind == SWITCH || kind == SHARED) mSwitches++;
+                if (kind == EARLY) mEarly++;
+                if (kind == CLEAN) mCleans++;
+                if (kind == RECYCLE) mRecycles++;
+                if (kind != SWITCH && kind != SHARED) mLastIdleRestart = stopped;
+                mLastUserWork = stopped;
+                mUsers.notifyAll();
+            }
+            String how = wasRunning ? "VM stopped in " + (stopped - stopStarted) + " ms" : "the VM was not running";
+            if (kind == SWITCH || kind == SHARED) {
+                Log.i(TAG_USERS, "user " + from + " out of the VM, " + how + ", next start for "
+                        + (kind == SHARED ? "shared images" : "user " + to));
+            } else {
+                Log.i(TAG_USERS, kind + ": run of users " + held + " ended, " + how
+                        + (to != ANY_USER ? ", next start for user " + to : ""));
+            }
+            // Nobody waits on the next start: it begins now, so the next request finds the VM up. A switch's start
+            // comes with the request that waits for it.
+            if (kind == EARLY || (kind != SWITCH && kind != SHARED && wasRunning)) warmUp();
+        }
+    }
+
+    // With mUsers held: r is handed to the VM.
+    private void took(Request r, long now) {
+        if (r.user != ANY_USER) {
+            mLastActivity = now;
+            mRunUsers.add(r.user);
+            if (!r.mCounted) {
+                r.mCounted = true;
+                mRunImages++;
+            }
+            if (!r.shared) {
+                if (!mVmHeld) { // the run held no per-user content yet
+                    mVmUser = r.user;
+                    mVmHeld = true;
+                }
+                mLastUserWork = now;
+                mInVmPerUser++;
+            }
+        }
+        r.mInVm = true;
+        mInVm++;
+    }
+
+    // With mUsers held: whether per-user content of this user may go into the run: one that took no image of another
+    // user, and holds per-user content of this user or none yet. A run kept for a user (a switch or an early switch
+    // for it, its hint) stays so while that user browses, unless a request another user waits on claims it (decide).
+    private boolean fits(int user, long now) {
+        if (!runOnly(user)) return false;
+        if (mVmUser == ANY_USER || mVmUser == user) return true;
+        return !mVmHeld && !keptFor(now);
+    }
+
+    // With mUsers held: whether the run took no image of a user other than this one.
+    private boolean runOnly(int user) {
+        for (int u : mRunUsers) if (u != user) return false;
+        return true;
+    }
+
+    // With mUsers held: whether the run is kept for its user, who has not had per-user content in it yet.
+    private boolean keptFor(long now) {
+        return !mVmHeld && mVmUser != ANY_USER && now - mLastUserWork < HOLD_PAUSE_MILLIS;
+    }
+
+    // With mUsers held: whether the run's user browses: its per-user requests are in the VM or queued, or ended less
+    // than HOLD_PAUSE_MILLIS ago.
+    // With mUsers held: the order (seq) of the oldest per-user request of the run's user that is not answered yet: 0
+    // while one is in the VM, Long.MAX_VALUE when there is none.
+    private long ownFirstSeq(long now) {
+        if (mVmUser == ANY_USER) return Long.MAX_VALUE;
+        if (mInVmPerUser > 0) return 0;
+        long first = Long.MAX_VALUE;
+        for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
+            for (Scheduler.Job j : queue.queued()) {
+                if (!j.shared && j.user == mVmUser && j.deadline > now) first = Math.min(first, j.seq);
+            }
+        }
+        return first;
+    }
+
+    // With mUsers held: work of no user and per-user content that fits the run. A shared image of the run's user goes
+    // into it. One of another user never goes into a run that took per-user content: it waits out its hold, then the
+    // run ends first (sharedAfterHold). Into a run that took none yet it may go, but it would make the run unfit for
+    // the next per-user request, so it waits while the run's user browses. The hold (holdEnded): always behind every
+    // per-user request of that user that came before it, so a request that waited for a switch is answered by the
+    // run it switched to. Then until the user pauses, for at most HOLD_MAX_MILLIS from when the run first answered
+    // its user, so a fresh run is not made unfit at once by an image that waited during the restart. Never longer
+    // than HOLD_LIMIT_MILLIS from its first queue. During a turn only the turn's requests go.
+    private boolean mayRun(Request r, long now, boolean browsing, long ownFirst) {
+        if (r.user == ANY_USER) return true;
+        if (mTurn && !inTurn(r)) return false;
+        if (!r.shared) return fits(r.user, now);
+        if (mVmUser == ANY_USER || r.user == mVmUser) return true;
+        if (mVmHeld) return false;
+        if (mRunUsers.contains(r.user)) return true;
+        return holdEnded(r, now, browsing, ownFirst);
+    }
+
+    // With mUsers held: whether a shared image of another user than the run's waited out its hold (mayRun).
+    private boolean holdEnded(Scheduler.Job r, long now, boolean browsing, long ownFirst) {
+        if (now - ((Request) r).mFirstQueuedAt >= HOLD_LIMIT_MILLIS) return true;
+        if (ownFirst < r.seq) return false;
+        if (!browsing) return true;
+        return mRunServedAt >= 0 && now - Math.max(((Request) r).mFirstQueuedAt, mRunServedAt) >= HOLD_MAX_MILLIS;
+    }
+
+    /**
+     * With mUsers held, no restart and no turn under way: when the run took per-user content of a user and a shared
+     * image of another user waited out its hold, the run ends once the requests in it are done, and the shared images
+     * queued by then (at most TURN_REQUESTS, the oldest first) get the fresh run before anything else.
+     */
+    private void sharedAfterHold(long now, boolean browsing, long ownFirst) {
+        if (!mVmHeld) return;
+        java.util.ArrayList<Scheduler.Job> shared = new java.util.ArrayList<>();
+        Scheduler.Job due = null;
+        for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
+            for (Scheduler.Job j : queue.queued()) {
+                if (!j.shared || j.user == ANY_USER || j.deadline <= now) continue;
+                shared.add(j);
+                if (j.user != mVmUser && holdEnded(j, now, browsing, ownFirst)
+                        && (due == null || j.seq < due.seq)) {
+                    due = j;
+                }
+            }
+        }
+        if (due == null) return;
+        shared.sort((x, y) -> Long.compare(x.seq, y.seq));
+        long bound = shared.get(Math.min(TURN_REQUESTS, shared.size()) - 1).seq;
+        startRestart(ANY_USER, due.user, SHARED, "a shared image held past its wait, the run holds per-user content"
+                + " of user " + mVmUser, now);
+        planTurn(true, ANY_USER, Math.max(bound, due.seq));
+    }
+
+    // With mUsers held: the requests of the next turn, begun once the restart decided now is done.
+    private void planTurn(boolean shared, int user, long seq) {
+        mTurnPending = true;
+        mTurnShared = shared;
+        mTurnUser = user;
+        mTurnSeq = seq;
+    }
+
+    // With mUsers held: whether the request is one of the turn's.
+    private boolean inTurn(Scheduler.Job j) {
+        return j.seq <= mTurnSeq && (mTurnShared ? j.shared : j.user == mTurnUser);
+    }
+
+    // With mUsers held: whether a request of the turn is still queued.
+    private boolean turnLeft(long now) {
+        for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
+            for (Scheduler.Job j : queue.queued()) {
+                if (j.user != ANY_USER && j.deadline > now && inTurn(j)) return true;
+            }
+        }
+        return false;
+    }
+
+    // With mUsers held: whether another user than this one has a queued per-user request it waits on.
+    private boolean othersWaiting(int user, long now) {
+        for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
+            for (Scheduler.Job j : queue.queued()) {
+                if (!j.shared && j.userWaiting && j.user != ANY_USER && j.user != user && j.deadline > now) {
+                    return true;
+                }
+            }
+        }
+        return mInVmPerUser > 0 && mVmUser != user;
+    }
+
+    /**
+     * With mUsers held: whether the run ends for per-user content, and for whose. While the run holds no user's
+     * per-user content it is claimed without a restart by the user of the oldest request the user waits on, else of
+     * the oldest request (once the user the run is kept for paused), when the run took no image of another user.
+     * Then the oldest per-user request a user waits on decides: when the run may not take it, the switch is at once.
+     * Background work the run may not take waits until the run's user is idle (when no request waits on the run), or
+     * until it waited BACKGROUND_SWITCH_MILLIS: then it gets a turn (backgroundTurn), before requests users wait on,
+     * at most one such turn per BACKGROUND_SWITCH_MILLIS.
+     */
+    private void decide(long now) {
+        Scheduler.Job oldestUrgent = null;
+        Scheduler.Job oldest = null;
+        Scheduler.Job oldestOther = null;
+        Scheduler.Job oldestOtherBackground = null;
+        boolean mine = false;
+        for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
+            for (Scheduler.Job j : queue.queued()) {
+                if (j.shared || j.user == ANY_USER || j.deadline <= now) continue;
+                if (j.userWaiting && (oldestUrgent == null || j.seq < oldestUrgent.seq)) oldestUrgent = j;
+                if (oldest == null || j.seq < oldest.seq) oldest = j;
+                if (fits(j.user, now)) {
+                    mine = true;
+                    continue;
+                }
+                if (oldestOther == null || j.seq < oldestOther.seq) oldestOther = j;
+                if (!j.userWaiting && (oldestOtherBackground == null || j.seq < oldestOtherBackground.seq)) {
+                    oldestOtherBackground = j;
+                }
+            }
+        }
+        if (!mVmHeld) {
+            // No per-user content in the run yet: claimed without a restart, by a request a user waits on at once,
+            // by background work once the user it is kept for paused.
+            Scheduler.Job first = oldestUrgent != null ? oldestUrgent : oldest;
+            if (first != null && runOnly(first.user) && (first.userWaiting || fits(first.user, now))) {
+                mVmUser = first.user;
+                return;
+            }
+        }
+        if (aged(oldestOtherBackground, now)) {
+            // Before any request a user waits on, whether it fits or switches: so requests users wait on, of one
+            // user or several, can never keep it out for good.
+            backgroundTurn(oldestOtherBackground, now);
+            return;
+        }
+        if (oldestUrgent != null) {
+            if (!fits(oldestUrgent.user, now)) {
+                startRestart(oldestUrgent.user, SWITCH, "a request the user waits on", now);
+            }
+            return;
+        }
+        if (oldestOther == null) return;
+        if (!mine && mInVm == 0 && now - mLastUserWork >= IDLE_SWITCH_MILLIS) {
+            startRestart(oldestOther.user, SWITCH, "background work, the VM's user idle", now);
+        }
+    }
+
+    // With mUsers held: whether work the run may not take waited BACKGROUND_SWITCH_MILLIS, and the last turn for such
+    // work was at least that long ago.
+    private boolean aged(Scheduler.Job other, long now) {
+        return other != null && now - other.queuedAt >= BACKGROUND_SWITCH_MILLIS
+                && now - mLastBackgroundTurn >= BACKGROUND_SWITCH_MILLIS;
+    }
+
+    /**
+     * With mUsers held: aged work of another user gets a turn: the run ends once the requests in it are done, and
+     * that user's requests queued by then (at most TURN_REQUESTS, the oldest first) go into the fresh run before
+     * anything else, also before requests a user waits on. Then the usual order holds again.
+     */
+    private void backgroundTurn(Scheduler.Job other, long now) {
+        java.util.ArrayList<Scheduler.Job> own = new java.util.ArrayList<>();
+        for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
+            for (Scheduler.Job j : queue.queued()) {
+                if (j.user == other.user && j.deadline > now) own.add(j);
+            }
+        }
+        own.sort((x, y) -> Long.compare(x.seq, y.seq));
+        long bound = own.get(Math.min(TURN_REQUESTS, own.size()) - 1).seq;
+        mLastBackgroundTurn = now;
+        startRestart(other.user, SWITCH, "background work that waited " + (now - other.queuedAt) + " ms", now);
+        planTurn(false, other.user, Math.max(bound, other.seq));
+    }
+
+    /**
+     * With mUsers held and nothing to take: at an idle moment (no request for IDLE_RESTART_MILLIS, none queued, none
+     * in the VM), a run that took images of two users restarts, and so does an old one or one that took many images.
+     * At most once per Limits.idleRestartGapMillis. True when a restart was decided.
+     */
+    private boolean idleRestart(long now) {
+        Limits limits = sLimits;
+        if (mInVm > 0 || mTurn || now - mLastActivity < IDLE_RESTART_MILLIS
+                || now - mLastIdleRestart < limits.idleRestartGapMillis()) {
+            return false;
+        }
+        boolean mixed = mRunUsers.size() > 1 || (mVmUser != ANY_USER && !runOnly(mVmUser));
+        boolean old = mRunImages > 0 && (mRunImages >= limits.recycleImages()
+                || now - mRunSince >= limits.recycleAgeMillis());
+        if (!mixed && !old) return false;
+        for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
+            for (Scheduler.Job j : queue.queued()) {
+                if (j.user != ANY_USER) return false;
+            }
+        }
+        if (mixed) {
+            startRestart(ANY_USER, CLEAN, "the run took images of users " + mRunUsers, now);
+        } else {
+            startRestart(ANY_USER, RECYCLE, "the run is " + (now - mRunSince) / 1000 + " s old with " + mRunImages
+                    + " images", now);
+        }
+        mLastIdleRestart = now; // a restart that stays undone (requests came) is not tried again at once
+        return true;
+    }
+
+    // With mUsers held.
+    private void startRestart(int to, String kind, String why, long now) {
+        startRestart(to, to, kind, why, now);
+    }
+
+    // With mUsers held. for: the user the restart is for, in the log (a shared image's user, the next run being
+    // nobody's).
+    private void startRestart(int to, int forUser, String kind, String why, long now) {
+        mRestart = true;
+        mRestartTo = to;
+        mRestartKind = kind;
+        if (kind == SWITCH || kind == SHARED || kind == EARLY) mSwitchStarted = now;
+        mTurnPending = false; // a turn is planned with its restart, after this call
+        if (kind == SWITCH || kind == SHARED) {
+            Log.i(TAG_USERS, "switch from user " + mVmUser + " to user " + forUser + " for " + why
+                    + (mVmUser == forUser ? ", the run took another user's image" : "") + ", " + mInVm + " in the VM");
+        } else {
+            Log.i(TAG_USERS, kind + " for " + why + ", " + mInVm + " in the VM");
+        }
+    }
+
+    /**
+     * Where a request meets the VM, on both lanes, before anything of it is sent: per-user content only goes into a VM
+     * start that got no image of another user, and the start is bound to the first user whose per-user content it
+     * gets. A bound start takes no image of another user any more, shared ones included. What a start got is kept
+     * until the next start, so the rule covers the whole life of every request sent to it, whichever lane sends first
+     * and however long its reply takes. False refuses the request.
+     */
+    private boolean bind(Request r, int generation, boolean up) {
+        if (r.user == ANY_USER) return true; // no user's image: any VM start
+        synchronized (mUsers) {
+            if (mBoundGeneration != generation) {
+                if (mBoundGeneration >= 0 && mBoundUser != ANY_USER) {
+                    Log.i(TAG_USERS, "VM start " + mBoundGeneration + " of user " + mBoundUser + " ended, "
+                            + mBoundRequests + " requests");
+                }
+                mBoundGeneration = generation;
+                mBoundUser = ANY_USER;
+                mBoundUsers.clear();
+                mInFlight.clear();
+                mBoundRequests = 0;
+            }
+            r.mRunBefore = mBoundUsers.toString();
+            if (r.shared && mBoundUser != ANY_USER && mBoundUser != r.user) {
+                Log.e(TAG_USERS, "refused: a shared image of user " + r.user + " in VM start " + generation
+                        + ", which took per-user content of user " + mBoundUser);
+                return false;
+            }
+            if (!r.shared) {
+                for (int u : mBoundUsers) {
+                    if (u == r.user) continue;
+                    Log.e(TAG_USERS, "refused: a request of user " + r.user + " in VM start " + generation
+                            + ", which took an image of user " + u);
+                    return false;
+                }
+                if (mBoundUser == ANY_USER) {
+                    mBoundUser = r.user;
+                    Log.i(TAG_USERS, "VM start " + generation + " holds user " + r.user
+                            + (mSwitchStarted >= 0 && !mRestart
+                                    ? ", " + (mClock.now() - mSwitchStarted) + " ms after the switch began" : "")
+                            + (up ? ", the VM was up" : ", the VM started for it"));
+                }
+            }
+            mBoundUsers.add(r.user);
+            for (Request x : mInFlight) {
+                if (x == r) continue;
+                x.mOverlap = true;
+                r.mOverlap = true;
+            }
+            if (!mInFlight.contains(r)) mInFlight.add(r); // a second attempt is the same request
+            return true;
+        }
+    }
+
+    // A request a lane thread took is done: it no longer counts as in the VM.
+    private void done(Request r, long started) {
+        synchronized (mUsers) {
+            mInFlight.remove(r);
+            if (r.user != ANY_USER) {
+                if (mBoundGeneration == mVm.generation()) mBoundRequests++;
+                mLastActivity = mClock.now();
+            }
+            if (!r.shared && r.user != ANY_USER && r.user == mBoundUser && mBoundGeneration == mVm.generation()
+                    && mSwitchStarted >= 0 && !mRestart && r.user == mVmUser && r.answer != null) {
+                Log.i(TAG_USERS, "VM start " + mBoundGeneration + " of user " + r.user + ": first answer "
+                        + (mClock.now() - mSwitchStarted) + " ms after the switch began");
+                mSwitchStarted = -1;
+            }
+            // One line per request, when it ends: not when the small lane sends it on to the big lane (bigLane),
+            // which is no answer to its caller. Total: from the first queue to the answer, both lanes.
+            if (sUserLog && r.user != ANY_USER && r.mInVm && !r.bigLane) {
+                Log.i(TAG_USERS, "request of user " + r.user + (r.shared ? " shared" : " per-user")
+                        + (r.mSentTo >= 0 ? " in VM start " + r.mSentTo
+                        : " not sent") + ", " + (r.userWaiting ? "urgent" : "background") + ", waited "
+                        + (started - r.queuedAt) + " ms, vm " + (mClock.now() - started) + " ms, status " + r.status
+                        + ", total " + (mClock.now() - r.mFirstQueuedAt) + " ms, run had users " + r.mRunBefore);
+            }
+            if (r.mInVm) {
+                r.mInVm = false;
+                mInVm--;
+                if (!r.shared && r.user != ANY_USER) mInVmPerUser--;
+            }
+            if (!r.shared && r.user != ANY_USER && r.user == mVmUser) {
+                mLastUserWork = mClock.now();
+                if (mRunServedAt < 0 && r.answer != null && !r.bigLane) mRunServedAt = mLastUserWork;
+            }
+            mUsers.notifyAll();
         }
     }
 

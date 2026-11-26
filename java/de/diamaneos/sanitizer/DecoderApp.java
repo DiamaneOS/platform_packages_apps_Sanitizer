@@ -59,6 +59,9 @@ public final class DecoderApp extends Application implements DecoderProvider {
     public synchronized Decoder decoder() {
         if (mDecoder == null) {
             Decoder.sTimingLog = DebugBuild.timingLog();
+            // The per-request user lines (DecoderUsers) for the release suite: debuggable builds only.
+            Decoder.sUserLog = DebugBuild.debuggable();
+            Decoder.sLimits = DebugBuild.decoderLimits();
             mDecoder = new Decoder(new GuestVm(this, VM_KERNEL, VM_INITRD, VM_MEMORY_BYTES));
         }
         return mDecoder;

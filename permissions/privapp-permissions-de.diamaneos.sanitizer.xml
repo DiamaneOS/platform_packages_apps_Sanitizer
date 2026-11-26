@@ -14,7 +14,8 @@
   See the License for the specific language governing permissions and
   limitations under the License.
 -->
-<!-- The decode service is one instance for all users (singleUser), so it needs to act across users. -->
+<!-- The decode service is one instance for all users (singleUser), so it needs to act across users. Its other
+     cross-user permission, INTERACT_ACROSS_USERS_FULL, is granted by the platform signature, not here. -->
 <permissions>
     <privapp-permissions package="de.diamaneos.sanitizer">
         <permission name="android.permission.INTERACT_ACROSS_USERS"/>

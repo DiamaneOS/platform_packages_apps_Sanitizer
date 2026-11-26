@@ -27,8 +27,13 @@
 
     <uses-permission android:name="android.permission.MANAGE_VIRTUAL_MACHINE" />
     <uses-permission android:name="android.permission.USE_CUSTOM_VIRTUAL_MACHINE" />
-    <!-- One service and one VM for every user and profile: callers include the system server and SystemUI. -->
+    <!-- One service and one VM for every user and profile: callers include the system server and SystemUI, and the
+         MediaProvider and launcher of every user. The singleUser service needs the first permission. The activity
+         manager hands a bind from another user to the one service in user 0 only when the service holds the second
+         (ActivityManagerService.isValidSingletonCall). Without it every user and profile starts its own copy, whose
+         VM finds no room in the memory pool and cannot start. -->
     <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" />
+    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS_FULL" />
     <!-- The clean icon cache's warm-up (AppImages) reads the resources of any installed app. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-feature android:name="android.software.virtualization_framework" android:required="true" />

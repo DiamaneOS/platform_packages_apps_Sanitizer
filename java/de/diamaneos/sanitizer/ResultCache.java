@@ -25,8 +25,9 @@ import java.util.Map;
 
 /**
  * Checked VM answers by the content of the file: SHA-256 of the bytes plus the operation, its arguments and the
- * Android user who asked. Asking again for the same file costs nothing. Per user, so the time an answer takes does not
- * tell one user (or profile) what another one decoded lately. Only answers that passed every check are stored, and only
+ * owner user of the image (DecodeService.ownerUser), never the process that asked: a system server or SystemUI that
+ * asks for every user keeps each user's answers apart. Asking again for the same file costs nothing. Per owner user,
+ * so the time an answer takes does not tell one user (or profile) what another one decoded lately. Only answers that passed every check are stored, and only
  * clean answers (OK, UNSUPPORTED, INVALID), never "unavailable". Bounded in bytes, least recently used out first.
  */
 final class ResultCache {
