@@ -804,7 +804,7 @@ public final class HostChecks {
         GuestLink.Answer big = new GuestLink.Answer();
         big.pixels = new byte[ResultCache.MAX_ENTRY_BYTES + 1];
         Object kBig = ResultCache.key(new byte[32], 3, 1, 1, 0);
-        c.put(kBig, big);
+        c.put(kBig, big, null);
         boolean ok = c.get(kBig) == null;
         int stored = 0;
         for (int i = 0; i < 40; i++) {
@@ -812,7 +812,7 @@ public final class HostChecks {
             a.pixels = new byte[1 << 20];
             byte[] d = new byte[32];
             d[0] = (byte) i;
-            c.put(ResultCache.key(d, 3, 1, 1, 0), a);
+            c.put(ResultCache.key(d, 3, 1, 1, 0), a, null);
         }
         for (int i = 0; i < 40; i++) {
             byte[] d = new byte[32];
@@ -948,8 +948,16 @@ public final class HostChecks {
         private boolean mReused;
         private boolean mRunning;
 
+        private final GuestLink[] mLatest = new GuestLink[2];
+
         @Override
-        public GuestLink link(boolean small, long deadline) throws IOException {
+        public synchronized Decoder.Connection link(boolean small, long deadline) throws IOException {
+            GuestLink link = connect(small, deadline);
+            mLatest[small ? 1 : 0] = link;
+            return new Decoder.Connection(link, generation, mReused);
+        }
+
+        private GuestLink connect(boolean small, long deadline) throws IOException {
             Object next;
             synchronized (this) {
                 if (small) {
@@ -1004,7 +1012,13 @@ public final class HostChecks {
 
         volatile long stopMillis; // real time a stop takes (a VM stop on the phone takes 0.6 to 1 s)
 
+        volatile boolean stopFails; // the next stop fails before it does anything (an OutOfMemoryError)
+
         @Override public void stop() {
+            if (stopFails) {
+                stopFails = false;
+                throw new OutOfMemoryError("VM stop (injected)");
+            }
             if (stopMillis > 0) {
                 try {
                     Thread.sleep(stopMillis);
@@ -1022,12 +1036,8 @@ public final class HostChecks {
             return mRunning;
         }
 
-        @Override public synchronized boolean lastLinkReused(boolean small) {
-            return mReused;
-        }
-
-        @Override public synchronized void dropLink(boolean small) {
-            drops++;
+        @Override public synchronized void dropLink(boolean small, Decoder.Connection connection) {
+            if (generation == connection.generation && mLatest[small ? 1 : 0] == connection.link) drops++;
         }
 
         @Override public String lastError() {
@@ -1040,13 +1050,27 @@ public final class HostChecks {
 
         volatile int endedGeneration = -1; // the VM start that ended on its own (DyingChannel)
 
+        volatile Runnable onEndAsked; // runs when the decoder asks how a start ended (another lane acts meanwhile)
+
         @Override public boolean endedOnItsOwn(int generation, long waitMillis) {
+            Runnable meanwhile = onEndAsked;
+            if (meanwhile != null) meanwhile.run();
             return endedGeneration == generation;
+        }
+
+        @Override public synchronized void stop(int generation) {
+            if (this.generation == generation) stop();
         }
 
         synchronized void died() {
             endedGeneration = generation;
             mRunning = false;
+        }
+
+        // The other lane started the VM again: a new start runs.
+        synchronized void startedAgain() {
+            generation++;
+            mRunning = true;
         }
     }
 
@@ -1203,16 +1227,29 @@ public final class HostChecks {
                 base, gainBlock(gw, gh, gainParams()), gain, end(0));
     }
 
+    // The caller's part of a request's end: it gives back its reference to the answer's pixels (the cache may keep
+    // its own), as DecodeService does once it made a handle and the handle went.
+    static Decoder.Request taken(Decoder.Request r) {
+        r.releaseCharge();
+        return r;
+    }
+
+    // What the decoder holds once nothing is in flight and its cache is cleared: 0 unless something leaked.
+    static long idleHeld(Decoder d) {
+        d.clearCache();
+        return d.held();
+    }
+
     static Decoder.Request probe(Decoder d, byte[] file, String lane) {
         if (!d.reserve(lane, file.length)) throw new IllegalStateException("no budget for the test input");
-        return d.run(new Decoder.Request(GuestLink.OP_PROBE, 0, 0, file, file.length, file.length, lane, false, FAR)
-                .forUser(0));
+        return taken(d.run(new Decoder.Request(GuestLink.OP_PROBE, 0, 0, file, file.length, file.length, lane, false,
+                FAR).forUser(0)));
     }
 
     static Decoder.Request thumb(Decoder d, byte[] file, int box, String lane) {
         if (!d.reserve(lane, file.length)) throw new IllegalStateException("no budget for the test input");
-        return d.run(new Decoder.Request(GuestLink.OP_THUMBNAIL, box, box, file, file.length, file.length, lane, false,
-                FAR).forUser(0));
+        return taken(d.run(new Decoder.Request(GuestLink.OP_THUMBNAIL, box, box, file, file.length, file.length, lane,
+                false, FAR).forUser(0)));
     }
 
     static Decoder.Request streamed(Decoder d, FakeSource src, byte[] digest, String lane) {
@@ -1220,7 +1257,7 @@ public final class HostChecks {
                 .forUser(0);
         r.source = src;
         r.digest = digest;
-        return d.run(r);
+        return taken(d.run(r));
     }
 
     static void check(String what, boolean ok, String detail) {
@@ -1244,7 +1281,7 @@ public final class HostChecks {
             int box = op == GuestLink.OP_THUMBNAIL ? 8 : 0;
             Decoder.Request q = new Decoder.Request(op, box, box, file, file.length, file.length, lane, urgent, FAR)
                     .forUser(user);
-            Decoder.Request r = d.run(shared ? q.sharedImage() : q);
+            Decoder.Request r = taken(d.run(shared ? q.sharedImage() : q));
             status[at] = r.status;
             synchronized (order) {
                 order.add(at);
@@ -1367,7 +1404,7 @@ public final class HostChecks {
             boolean oneUser = true;
             for (java.util.Set<Integer> users : usersPerStart.values()) oneUser &= perUser(users) <= 1;
             check("users: two users' background work never meets in one VM start", allOk && oneUser
-                    && d.switches() <= 4 && d.held() == 0, "all ok " + allOk + ", users per start " + usersPerStart
+                    && d.switches() <= 4 && idleHeld(d) == 0, "all ok " + allOk + ", users per start " + usersPerStart
                     + ", switches " + d.switches() + ", held " + d.held());
 
             // An urgent request of another user while one user's background work runs: a switch at once, the urgent
@@ -1408,7 +1445,9 @@ public final class HostChecks {
                             + ", switches " + d.switches());
 
             // Urgent requests of two users go in the order they came, each switch only when the oldest one is of
-            // the other user: 0, 0, 10, 10, 0 is three VM starts, not five.
+            // the other user: 0, 0, 10, 10, 0 is three VM starts, not five. Each request is queued before the next
+            // one is made (its order is known, not a guess from thread timing), and the order is the one the requests
+            // reach the VM in (bind), not the one their callers' threads happen to return in.
             usersPerStart.clear();
             vm = new FakeVm();
             vm.countStarts = true;
@@ -1418,19 +1457,50 @@ public final class HostChecks {
             d = decoder(vm, c);
             status = new int[5];
             java.util.Arrays.fill(status, Integer.MIN_VALUE);
-            order = new ArrayList<>();
             threads = new ArrayList<>();
+            java.util.Map<Decoder.Request, Integer> names = new java.util.concurrent.ConcurrentHashMap<>();
+            List<Integer> sent = java.util.Collections.synchronizedList(new ArrayList<>());
+            java.util.function.BiConsumer<Integer, Decoder.Request> all = Decoder.sAllSentForTest;
+            Decoder.sAllSentForTest = (generation, r) -> {
+                if (all != null) all.accept(generation, r);
+                Integer name = names.get(r);
+                if (name != null) sent.add(name);
+            };
             int[] users = {0, 0, 10, 10, 0};
-            for (int i = 0; i < users.length; i++) {
-                threads.add(request(d, GuestLink.OP_THUMBNAIL, new byte[] {(byte) (40 + i)}, users[i], true,
-                        users[i] + "/a" + i, status, i, order));
-                Thread.sleep(60);
+            boolean queuedInOrder = true;
+            try {
+                for (int i = 0; i < users.length; i++) {
+                    byte[] file = {(byte) (40 + i)};
+                    String lane = users[i] + "/a" + i;
+                    if (!d.reserve(lane, file.length)) throw new IllegalStateException("no budget for the test input");
+                    Decoder.Request q = new Decoder.Request(GuestLink.OP_THUMBNAIL, 8, 8, file, file.length,
+                            file.length, lane, true, FAR).forUser(users[i]);
+                    names.put(q, i);
+                    int at = i;
+                    Decoder dd = d;
+                    int[] st = status;
+                    int before = TurnChecks.queued(d);
+                    Thread t = new Thread(() -> st[at] = taken(dd.run(q)).status);
+                    t.start();
+                    threads.add(t);
+                    // The first one goes into the VM (held there), each later one waits in the queue.
+                    queuedInOrder &= waitFor(() -> {
+                        try {
+                            return at == 0 ? sent.size() == 1 : TurnChecks.queued(dd) > before;
+                        } catch (Exception e) {
+                            return false;
+                        }
+                    }, 3000);
+                }
+                hold.release.countDown();
+                for (Thread t : threads) t.join(30000);
+            } finally {
+                Decoder.sAllSentForTest = all;
             }
-            hold.release.countDown();
-            for (Thread t : threads) t.join(30000);
-            check("users: urgent requests of two users in the order they came, three VM starts",
-                    order.equals(java.util.Arrays.asList(0, 1, 2, 3, 4)) && usersPerStart.size() == 3,
-                    "order " + order + ", users per start " + usersPerStart);
+            check("users: urgent requests of two users reach the VM in the order they came, three VM starts",
+                    queuedInOrder && sent.equals(java.util.Arrays.asList(0, 1, 2, 3, 4)) && usersPerStart.size() == 3
+                            && allOk(status), "queued in order " + queuedInOrder + ", sent " + sent
+                            + ", users per start " + usersPerStart + ", statuses " + java.util.Arrays.toString(status));
 
             // Shared images of two users in turn (SystemUI's notifications of the personal and the work profile): no
             // switch at all while the run took no per-user content, and they never bind a VM start. Once it took
@@ -1493,7 +1563,7 @@ public final class HostChecks {
             Decoder.Request none = d.run(new Decoder.Request(GuestLink.OP_PROBE, 0, 0, f, f.length, f.length, "x",
                     true, FAR));
             check("users: a request of no known user never reaches the VM", none.status == Decoder.UNAVAILABLE
-                    && vm.links == 0 && d.held() == 0, "status " + none.status + ", links " + vm.links);
+                    && vm.links == 0 && idleHeld(d) == 0, "status " + none.status + ", links " + vm.links);
 
             // Answers are kept per owner user: the same file of another user goes to the VM again (in its own VM
             // start), the first user's second ask is answered from the cache.
@@ -1830,7 +1900,7 @@ public final class HostChecks {
             request(d, GuestLink.OP_PROBE, killer, 10, false, true, "10/mp", st, 2, o).join(30000);
             check("restarts: an image that brought the VM down is refused at once, for its own user only",
                     st[0] == Decoder.UNAVAILABLE && st[1] == Decoder.UNAVAILABLE && nothingSent
-                            && st[2] == GuestLink.OK && d.held() == 0, java.util.Arrays.toString(st) + ", nothing sent "
+                            && st[2] == GuestLink.OK && idleHeld(d) == 0, java.util.Arrays.toString(st) + ", nothing sent "
                             + nothingSent + ", refused in " + refusedMs + " ms");
             clock.addAndGet(Decoder.POISON_MILLIS + 1);
             int[] again = unset(1);
@@ -1896,7 +1966,7 @@ public final class HostChecks {
         Decoder d = new Decoder(vm, c);
         Decoder.Request r = probe(d, new byte[] {1, 2, 3}, "a");
         check("decoder: a dead kept link is tried once more", r.status == GuestLink.OK && vm.links == 2 && vm.drops == 1
-                && vm.stops == 0 && d.held() == 0, "status " + r.status + ", links " + vm.links + ", stops " + vm.stops);
+                && vm.stops == 0 && idleHeld(d) == 0, "status " + r.status + ", links " + vm.links + ", stops " + vm.stops);
 
         // A fresh connection that breaks: the VM is stopped and the image is refused at once for a while (nothing
         // sent), alone in the VM. A failure of the VM is no verdict on the file: a second break after that time is
@@ -1920,7 +1990,7 @@ public final class HostChecks {
         Decoder.Request r4 = probe(d, file, "a");
         check("decoder: a broken fresh link is refused at once for a while, never a lasting verdict on the file",
                 r1.status == Decoder.UNAVAILABLE && refusedAtOnce && r2b.status == Decoder.UNAVAILABLE && refusedAgain
-                        && r4.status == GuestLink.OK && vm.stops >= 2 && d.held() == 0,
+                        && r4.status == GuestLink.OK && vm.stops >= 2 && idleHeld(d) == 0,
                 r1.status + " " + r2.status + " (at once " + refusedAtOnce + ") " + r2b.status + " " + r3.status
                         + " (at once " + refusedAgain + ") " + r4.status + ", stops " + vm.stops);
 
@@ -1939,7 +2009,7 @@ public final class HostChecks {
         Decoder.Request m3 = probe(d, mixed, "a");
         check("decoder: a worker's death and the VM's end on one file are no INVALID",
                 m1.status == Decoder.UNAVAILABLE && m2.status == Decoder.UNAVAILABLE && m3.status == GuestLink.OK
-                        && d.held() == 0, m1.status + " " + m2.status + " " + m3.status);
+                        && idleHeld(d) == 0, m1.status + " " + m2.status + " " + m3.status);
 
         // Workers that died (INTERNAL) twice: a strike each, INVALID. BUSY twice: never a strike.
         vm = new FakeVm();
@@ -1956,7 +2026,7 @@ public final class HostChecks {
         Decoder.Request b3 = probe(d, new byte[] {8}, "a");
         check("decoder: INTERNAL twice is INVALID, BUSY never a strike", i1.status == Decoder.UNAVAILABLE
                 && i2.status == GuestLink.INVALID && b1.status == Decoder.UNAVAILABLE && b2.status == Decoder.UNAVAILABLE
-                && b3.status == GuestLink.OK && vm.stops == 0 && d.held() == 0,
+                && b3.status == GuestLink.OK && vm.stops == 0 && idleHeld(d) == 0,
                 i1.status + " " + i2.status + " / " + b1.status + " " + b2.status + " " + b3.status);
 
         // A late BUSY after the pixels: also no strike, and the pixel budget goes back.
@@ -1970,7 +2040,7 @@ public final class HostChecks {
         Decoder.Request l2 = thumb(d, new byte[] {9}, 8, "a");
         Decoder.Request l3 = thumb(d, new byte[] {9}, 8, "a");
         check("decoder: a late BUSY is no strike and frees its pixels", l1.status == Decoder.UNAVAILABLE
-                && l2.status == Decoder.UNAVAILABLE && l3.status == GuestLink.OK && d.held() == 0,
+                && l2.status == Decoder.UNAVAILABLE && l3.status == GuestLink.OK && idleHeld(d) == 0,
                 l1.status + " " + l2.status + " " + l3.status + ", held " + d.held());
 
         // The caller's file fails while sent: no stop, no strike, again and again.
@@ -2003,7 +2073,7 @@ public final class HostChecks {
         vm.always = cat(reply(GuestLink.REPLY_MAGIC, 0, 1, w, h, 0, w * h * 4), new byte[w * h * 4], end(0));
         d = new Decoder(vm, c);
         Decoder.Request big = thumb(d, new byte[GuestLink.MAX_BUFFERED_BYTES], 4096, "big");
-        check("decoder: 32 MiB in, 32 MiB out on one lane", big.status == GuestLink.OK && d.held() == 0,
+        check("decoder: 32 MiB in, 32 MiB out on one lane", big.status == GuestLink.OK && idleHeld(d) == 0,
                 "status " + big.status + ", held " + d.held());
 
         // A hook with input (the self-test's leak scan) sends its bytes to the VM, as a decode does. It was sent
@@ -2067,7 +2137,7 @@ public final class HostChecks {
         d.release("h3", third);
         // Room again: the same file is decoded, not refused from a cache.
         Decoder.Request nb3 = thumb(d, new byte[] {10}, 2048, "y");
-        check("decoder: NO_ROOM is not cached", nb3.status == GuestLink.OK && d.held() == 0,
+        check("decoder: NO_ROOM is not cached", nb3.status == GuestLink.OK && idleHeld(d) == 0,
                 "status " + nb3.status + ", held " + d.held());
 
         // The largest HDR reply the link takes fits an empty lane, so NO_ROOM always passes: a full-size base and the
@@ -2169,7 +2239,7 @@ public final class HostChecks {
         d = new Decoder(vm, c);
         Decoder.Request leak = thumb(d, new byte[] {11}, 64, "a");
         check("decoder: a link lost before the trailer leaks no budget", leak.status == Decoder.UNAVAILABLE
-                && d.held() == 0 && vm.stops == 1, "status " + leak.status + ", held " + d.held());
+                && idleHeld(d) == 0 && vm.stops == 1, "status " + leak.status + ", held " + d.held());
 
         // A test holds the VM down: stopped, nothing linked, unavailable, and no backoff afterwards.
         vm = new FakeVm();
@@ -2197,7 +2267,7 @@ public final class HostChecks {
         Decoder.Request large = thumb(d, new byte[GuestLink.SMALL_INPUT_BYTES + 1], 8, "a");
         check("decoder: small lane first, BIG_LANE goes on, large inputs straight to the big lane",
                 sm.status == GuestLink.OK && bigBefore == 0 && on.status == GuestLink.OK && large.status == GuestLink.OK
-                        && vm.smallLinks == 2 && vm.links == 2 && vm.stops == 0 && d.held() == 0,
+                        && vm.smallLinks == 2 && vm.links == 2 && vm.stops == 0 && idleHeld(d) == 0,
                 sm.status + " " + on.status + " " + large.status + ", small links " + vm.smallLinks + ", big links "
                         + vm.links + ", held " + d.held());
 
@@ -2301,7 +2371,7 @@ public final class HostChecks {
         vm.always = probeOk();
         Decoder.Request f3 = probe(d, new byte[] {13}, "a");
         check("decoder: a failed start backs off", f1.status == Decoder.UNAVAILABLE && f2.status == Decoder.UNAVAILABLE
-                && during == 1 && f3.status == GuestLink.OK && vm.links == 2 && d.held() == 0,
+                && during == 1 && f3.status == GuestLink.OK && vm.links == 2 && idleHeld(d) == 0,
                 f1.status + " " + f2.status + " " + f3.status + ", links " + vm.links);
     }
 
@@ -2625,7 +2695,7 @@ public final class HostChecks {
             return generation;
         }
 
-        @Override public synchronized GuestLink link(boolean small, long deadline) throws IOException {
+        @Override public synchronized Decoder.Connection link(boolean small, long deadline) throws IOException {
             if (mStopped) {
                 mStopped = false;
                 generation++;
@@ -2633,7 +2703,7 @@ public final class HostChecks {
             int lane = small ? 1 : 0;
             mReused[lane] = mLinks[lane] != null && !mLinks[lane].isBroken();
             if (!mReused[lane]) mLinks[lane] = new GuestLink(new UnixChannel(small ? mSocket + ".small" : mSocket), small);
-            return mLinks[lane];
+            return new Decoder.Connection(mLinks[lane], generation, mReused[lane]);
         }
 
         @Override public synchronized void stop() {
@@ -2643,15 +2713,19 @@ public final class HostChecks {
             dropLink(true);
         }
 
+        @Override public synchronized void stop(int generation) {
+            if (generation == this.generation) stop();
+        }
+
         @Override public synchronized boolean isRunning() {
             return !mStopped;
         }
 
-        @Override public synchronized boolean lastLinkReused(boolean small) {
-            return mReused[small ? 1 : 0];
+        @Override public synchronized void dropLink(boolean small, Decoder.Connection connection) {
+            if (generation == connection.generation && mLinks[small ? 1 : 0] == connection.link) dropLink(small);
         }
 
-        @Override public synchronized void dropLink(boolean small) {
+        private synchronized void dropLink(boolean small) {
             GuestLink l = mLinks[small ? 1 : 0];
             if (l != null) l.close();
             mLinks[small ? 1 : 0] = null;
@@ -3039,6 +3113,15 @@ public final class HostChecks {
         IsolationChecks.run();
         OwnerChecks.run();
         TurnChecks.run();
+        CleanupChecks.run();
+        ClaimChecks.run();
+        ReadChecks.run();
+        AdmissionChecks.run();
+        QueueAdmissionChecks.run();
+        BudgetChecks.run();
+        TransferChecks.run();
+        FdChannelChecks.run();
+        VmRunsChecks.run();
         System.out.println("DONE pass=" + sPass + " fail=" + sFail + " in " + (System.nanoTime() - T0) / 1000000
                 + " ms");
         System.exit(sFail == 0 ? 0 : 1);

@@ -55,8 +55,9 @@ import de.diamaneos.sanitizer.decode.Thumbnail;
  * Test builds only. Runs the decode service's checks and logs one line per check under the tag DecoderSelfTest, then
  * "DONE pass=N fail=M". Modes (intent extra "mode"): "host" runs only the checks without a VM (the hostile guest stub
  * and the scheduler), "all" adds the VM checks (memory sizes, timings, the lockdown hooks, failing closed) and the
- * same service through binder, resolved by its action like MediaProvider binds it. "prepare" only makes the images
- * folder below and logs "READY" and its path.
+ * same service through binder, resolved by its action like MediaProvider binds it. "fds" checks only that the
+ * service closes a request's descriptor on every way out, through binder, no VM needed. "prepare" only makes the
+ * images folder below and logs "READY" and its path.
  *
  * <p>The VM's kernel and initramfs (signed with the test key that test builds' pvmfw trusts) are pushed to
  * /data/local/tmp/decoder-vm/, whose label the VM manager accepts, and the test images to this app's external files
@@ -82,6 +83,11 @@ public class SelfTestActivity extends Activity {
         }
         new Thread(() -> {
             try {
+                if ("fds".equals(mode)) {
+                    descriptorChecks();
+                    log("DONE pass=" + mPass + " fail=" + mFail);
+                    return;
+                }
                 hostChecks();
                 if (!"host".equals(mode)) vmChecks();
             } catch (Throwable t) {
@@ -309,6 +315,77 @@ public class SelfTestActivity extends Activity {
         }
 
         schedulerChecks();
+        offsetChecks();
+    }
+
+    // A budget for FdChannel's reads, with no VM behind it.
+    private static Decoder budgetOnly() {
+        return new Decoder(new Decoder.Vm() {
+            @Override public int generation() { return 0; }
+            @Override public Decoder.Connection link(boolean small, long deadline) throws IOException {
+                throw new IOException("no VM in this check");
+            }
+            @Override public void stop() {}
+            @Override public void stop(int generation) {}
+            @Override public boolean isRunning() { return false; }
+            @Override public void dropLink(boolean small, Decoder.Connection connection) {}
+            @Override public boolean lanes() { return false; }
+            @Override public String cpus() { return "0"; }
+            @Override public String lastError() { return ""; }
+            @Override public boolean heldDown() { return false; }
+            @Override public boolean endedOnItsOwn(int generation, long waitMillis) { return false; }
+        });
+    }
+
+    // One rule for a regular file's descriptor, on both ways a file is read: from its start, the whole file, and a
+    // descriptor moved away from the start is refused as OFFSET, never read from where it stands.
+    private void offsetChecks() throws Exception {
+        Decoder budget = budgetOnly();
+        File f = new File(getCacheDir(), "offset-check.jpg");
+        byte[] jpeg = new byte[4096];
+        jpeg[0] = (byte) 0xff;
+        jpeg[1] = (byte) 0xd8;
+        jpeg[2] = (byte) 0xff;
+        Files.write(f.toPath(), jpeg);
+        long deadline = SystemClock.uptimeMillis() + 5000;
+        try {
+            FdChannel at0 = new FdChannel(ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY));
+            FdChannel.Input whole = at0.readInput(8192, false, deadline, budget, "selftest");
+            at0.close();
+            if (whole.status == FdChannel.Input.OK) budget.release("selftest", whole.reserved);
+            if (whole.status == FdChannel.Input.OK && whole.len == jpeg.length) {
+                pass("offset: a file at its start is read whole", "");
+            } else {
+                fail("offset: a file at its start is read whole", "status " + whole.status + ", " + whole.len);
+            }
+            for (int stream = 0; stream < 2; stream++) {
+                String what = stream == 1 ? "streamed" : "buffered";
+                ParcelFileDescriptor pfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+                Os.lseek(pfd.getFileDescriptor(), 100, OsConstants.SEEK_SET);
+                FdChannel moved = new FdChannel(pfd);
+                // Streamed: a file above the buffered size given here (1 KiB), as a large photo is above 32 MiB.
+                FdChannel.Input in = stream == 1 ? moved.streamInput(1024, 1 << 20, deadline, budget, "selftest")
+                        : moved.readInput(8192, false, deadline, budget, "selftest");
+                if (in != null && in.status == FdChannel.Input.OK) {
+                    budget.release("selftest", in.reserved);
+                    if (in.source != null) in.source.close();
+                }
+                moved.close();
+                if (in != null && in.status == FdChannel.Input.OFFSET) {
+                    pass("offset: a " + what + " file moved from its start is refused", "status " + in.status);
+                } else {
+                    fail("offset: a " + what + " file moved from its start is refused", in == null ? "not read"
+                            : "status " + in.status + ", " + in.len + " bytes");
+                }
+            }
+            if (budget.held() == 0) {
+                pass("offset: nothing held after the reads", "");
+            } else {
+                fail("offset: nothing held after the reads", budget.held() + " bytes");
+            }
+        } finally {
+            f.delete();
+        }
     }
 
     private void schedulerChecks() throws Exception {
@@ -357,9 +434,12 @@ public class SelfTestActivity extends Activity {
         return Files.readAllBytes(f.toPath());
     }
 
+    // A request through the decoder. The answer's pixels go back to the budget at once (the checks only look at them).
     private Decoder.Request call(Decoder d, int op, int a, int b, byte[] file, long millis) {
-        return d.run(new Decoder.Request(op, a, b, file, file == null ? 0 : file.length, 0, "selftest", true,
-                SystemClock.uptimeMillis() + millis).forUser(Decoder.ANY_USER));
+        Decoder.Request r = d.run(new Decoder.Request(op, a, b, file, file == null ? 0 : file.length, 0, "selftest",
+                true, SystemClock.uptimeMillis() + millis).forUser(Decoder.ANY_USER));
+        r.releaseCharge();
+        return r;
     }
 
     private void vmChecks() throws Exception {
@@ -463,6 +543,74 @@ public class SelfTestActivity extends Activity {
 
     private ServiceConnection mConnection;
 
+    private interface Call {
+        void call(DecodeRequest request) throws Exception;
+    }
+
+    /**
+     * Whether the service closed its copy of a request's descriptor when the call returned: the request carries the
+     * read end of a pipe, this app closes its own copy after the call, and a write then fails with EPIPE only when no
+     * read end is left open anywhere.
+     */
+    private String closedByService(Call call) throws Exception {
+        ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+        DecodeRequest r = new DecodeRequest();
+        r.file = pipe[0];
+        r.ownerPackage = "selftest";
+        r.priority = IDecodeService.PRIORITY_USER_WAITING;
+        r.mimeTypeHint = "image/png";
+        String outcome;
+        try {
+            call.call(r);
+            outcome = "answered";
+        } catch (SecurityException e) {
+            outcome = "refused";
+        }
+        pipe[0].close();
+        try {
+            Os.write(pipe[1].getFileDescriptor(), new byte[] {1}, 0, 1);
+            return outcome + ", still open in the service";
+        } catch (android.system.ErrnoException e) {
+            return e.errno == OsConstants.EPIPE ? null : outcome + ", write failed: " + e.getMessage();
+        } finally {
+            pipe[1].close();
+        }
+    }
+
+    // The service closes a request's descriptor when it refuses it at once: a bad box, a caller naming another
+    // user's image (SecurityException), and a region with bad arguments.
+    private void descriptorChecks() throws Exception {
+        IDecodeService s = bind();
+        if (s == null) {
+            fail("binder bind", "no service");
+            return;
+        }
+        String[] what = {"thumbnail with a zero box", "frames with a zero box", "region with bad arguments",
+            "probe naming another user", "thumbnail naming another user"};
+        Call[] calls = {
+            r -> s.decodeThumbnail(r, 0, 10),
+            r -> s.decodeFrames(r, 10, 0),
+            r -> s.decodeRegion(r, -1, 0, 10, 10, 1),
+            r -> {
+                r.ownerUser = 9999;
+                s.probe(r);
+            },
+            r -> {
+                r.ownerUser = 9999;
+                s.decodeThumbnail(r, 10, 10);
+            },
+        };
+        for (int i = 0; i < calls.length; i++) {
+            String open = closedByService(calls[i]);
+            if (open == null) {
+                pass("descriptor closed by the service: " + what[i], "");
+            } else {
+                fail("descriptor closed by the service: " + what[i], open);
+            }
+        }
+        unbindService(mConnection);
+    }
+
     private DecodeRequest request(File f) throws Exception {
         DecodeRequest r = new DecodeRequest();
         r.file = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
@@ -535,7 +683,7 @@ public class SelfTestActivity extends Activity {
             System.arraycopy(stripe, 0, frame, i * t.stripeRows * t.width * 4, stripe.length);
         }
         s.release(t.handle);
-        Bitmap vm = Bitmap.createBitmap(t.width, t.height, Bitmap.Config.ARGB_8888, true, DecodeChecks.colorSpaceOf(t));
+        Bitmap vm = Bitmap.createBitmap(t.width, t.height, Bitmap.Config.ARGB_8888, true, checkedColour(t.colorSpace, t.colorDescription));
         vm.copyPixelsFromBuffer(ByteBuffer.wrap(frame));
         Bitmap ref = ImageDecoder.decodeBitmap(ImageDecoder.createSource(chart),
                 (d, info, src) -> d.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE));
@@ -776,8 +924,10 @@ public class SelfTestActivity extends Activity {
     }
 
     private Decoder.Request hookCall(Decoder d, int hook, byte[] input) {
-        return d.run(new Decoder.Request(GuestLink.OP_HOOK, hook, 0, input, input.length, 0, "selftest", true,
-                SystemClock.uptimeMillis() + 30000).forUser(Decoder.ANY_USER));
+        Decoder.Request r = d.run(new Decoder.Request(GuestLink.OP_HOOK, hook, 0, input, input.length, 0, "selftest",
+                true, SystemClock.uptimeMillis() + 30000).forUser(Decoder.ANY_USER));
+        r.releaseCharge();
+        return r;
     }
 
     private static byte[] replace(byte[] in, byte[] from, byte[] to) {
@@ -834,5 +984,24 @@ public class SelfTestActivity extends Activity {
         } else {
             fail("recovers after backoff", "status " + (back == null ? "none" : back.status) + " after " + ms + " ms");
         }
+    }
+
+    // The wire colour of a checked reply as a public ColorSpace, as the framework's GateColorSpaces builds it.
+    private static android.graphics.ColorSpace checkedColour(int value, float[] description) {
+        final android.graphics.ColorSpace.Named[] named = {android.graphics.ColorSpace.Named.SRGB,
+                android.graphics.ColorSpace.Named.DISPLAY_P3, android.graphics.ColorSpace.Named.ADOBE_RGB,
+                android.graphics.ColorSpace.Named.PRO_PHOTO_RGB, android.graphics.ColorSpace.Named.BT2020,
+                android.graphics.ColorSpace.Named.BT2020_HLG, android.graphics.ColorSpace.Named.BT2020_PQ,
+                android.graphics.ColorSpace.Named.LINEAR_SRGB};
+        if (value >= 0 && value < named.length) return android.graphics.ColorSpace.get(named[value]);
+        if (value != 8 || description == null || description.length != 16) {
+            throw new IllegalArgumentException("unchecked colour " + value);
+        }
+        final float[] xyz = java.util.Arrays.copyOf(description, 9);
+        final android.graphics.ColorSpace.Rgb.TransferParameters transfer =
+                new android.graphics.ColorSpace.Rgb.TransferParameters(description[9], description[10],
+                        description[11], description[12], description[13], description[14], description[15]);
+        final android.graphics.ColorSpace matched = android.graphics.ColorSpace.match(xyz, transfer);
+        return matched != null ? matched : new android.graphics.ColorSpace.Rgb("Unknown", xyz, transfer);
     }
 }

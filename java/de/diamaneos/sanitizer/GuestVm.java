@@ -63,25 +63,17 @@ final class GuestVm implements Decoder.Vm {
     private VirtualMachine mVm;
     // A kept connection per lane: [0] the big lane, [1] the small lane.
     private final GuestLink[] mLinks = new GuestLink[2];
-    private volatile boolean mStopped = true;
-    // Counts starts. Each start's callbacks carry its number, so a late callback of an instance stopped earlier never
-    // marks the current one stopped.
-    private volatile int mGeneration;
+    // The starts and how each ended (VmRuns): each start's callbacks carry its number and record its own end, so a
+    // late callback of an instance stopped earlier never marks the current one stopped.
+    private final VmRuns mRuns = new VmRuns();
 
     // The test app's VM (images from /data/local/tmp on a debuggable build). The product's takes system_file only.
     private final boolean mTest;
-    private final boolean[] mLastReused = new boolean[2];
     // Two lanes (the small one beside the big one) and two vCPUs or more for them, unless a debuggable build's test
     // asks for the single lane (DebugBuild.SINGLE_LANE).
     private final boolean mLanes = !DebugBuild.singleLaneForTest();
     static final int LANE_VCPUS = 2;
     private volatile String mCpus = "not started";
-    private volatile String mLastError = "";
-    // How each VM start ended, guarded by mEnds (never by this object: link() holds that while it waits for a start,
-    // and the callbacks must get through): the last one this service stopped, the last one that ended on its own.
-    private final Object mEnds = new Object();
-    private int mStopAsked = -1;
-    private int mEndedOnItsOwn = -1;
 
     GuestVm(Context context, File kernel, File initrd, long memoryBytes) {
         this(context, kernel, initrd, memoryBytes, false);
@@ -104,7 +96,7 @@ final class GuestVm implements Decoder.Vm {
 
     @Override
     public synchronized boolean isRunning() {
-        return mVm != null && !mStopped;
+        return mVm != null && mRuns.running();
     }
 
     /**
@@ -112,14 +104,16 @@ final class GuestVm implements Decoder.Vm {
      * not come up in time: the caller fails closed and the scheduler starts again with backoff.
      */
     @Override
-    public synchronized GuestLink link(boolean small, long deadline) throws IOException {
+    public synchronized Decoder.Connection link(boolean small, long deadline) throws IOException {
         int lane = small ? 1 : 0;
         GuestLink kept = mLinks[lane];
-        mLastReused[lane] = kept != null && !kept.isBroken() && !mStopped;
-        if (mLastReused[lane]) return kept;
+        if (kept != null && !kept.isBroken() && mRuns.running()) {
+            return new Decoder.Connection(kept, mRuns.current(), true);
+        }
         if (kept != null) kept.close();
         mLinks[lane] = null;
-        if (mVm == null || mStopped) start();
+        if (mVm == null || !mRuns.running()) start();
+        final int generation = mRuns.current();
         IOException last = null;
         while (SystemClock.uptimeMillis() < deadline) {
             try {
@@ -127,14 +121,22 @@ final class GuestVm implements Decoder.Vm {
                 GuestLink link = new GuestLink(FdChannel.nonBlocking(pfd), small);
                 link.ping(Math.min(deadline, SystemClock.uptimeMillis() + 2000));
                 mLinks[lane] = link;
-                return link;
+                return new Decoder.Connection(link, generation, false);
             } catch (Exception e) {
                 last = e instanceof IOException ? (IOException) e : new IOException(e);
-                if (mStopped) break;
+                if (!mRuns.running(generation)) break;
                 SystemClock.sleep(100);
             }
         }
+        // Not up in time: this start goes, here under this lock, so no other lane's newer start can be stopped for it.
+        stop();
         throw last != null ? last : new IOException("VM not ready");
+    }
+
+    /** Stops that start, only while it is the current one (a start only begins in link, under this lock). */
+    @Override
+    public synchronized void stop(int generation) {
+        if (generation == mRuns.current()) stop();
     }
 
     /** Stops the VM. The next link() starts it again. */
@@ -145,9 +147,7 @@ final class GuestVm implements Decoder.Vm {
             mLinks[i] = null;
         }
         if (mVm != null) {
-            synchronized (mEnds) {
-                mStopAsked = mGeneration;
-            }
+            mRuns.stopping();
             try {
                 mVm.stop();
             } catch (Exception e) {
@@ -160,13 +160,12 @@ final class GuestVm implements Decoder.Vm {
             }
         }
         mVm = null;
-        mStopped = true;
+        mRuns.stopping();
     }
 
     private void start() throws IOException {
         stop();
-        mLastError = ""; // an error is the last start's, never an older one's
-        final int generation = ++mGeneration;
+        final int generation = mRuns.begin(); // an error is the last start's, never an older one's
         deleteTree(new File(mContext.getFilesDir(), OLD_COPY));
         File kernel = mKernel;
         File initrd = mInitrd;
@@ -188,32 +187,27 @@ final class GuestVm implements Decoder.Vm {
                 @Override public void onPayloadReady(VirtualMachine v) {}
                 @Override public void onPayloadFinished(VirtualMachine v, int exitCode) {}
                 @Override public void onError(VirtualMachine v, int errorCode, String message) {
-                    if (generation != mGeneration) return; // an instance stopped earlier
-                    mLastError = printable("VM error " + errorCode + ": " + message);
-                    Log.e(TAG, mLastError);
-                    mStopped = true;
-                    ended(generation);
+                    String error = printable("VM error " + errorCode + ": " + message);
+                    Log.e(TAG, "VM start " + generation + ": " + error);
+                    mRuns.ended(generation, error);
                 }
                 @Override public void onStopped(VirtualMachine v, int reason) {
-                    if (generation != mGeneration) return;
-                    Log.w(TAG, "VM stopped, reason " + reason);
-                    mStopped = true;
-                    ended(generation);
+                    Log.w(TAG, "VM start " + generation + " stopped, reason " + reason);
+                    mRuns.ended(generation, null);
                 }
             });
-            mStopped = false;
             vm.run();
             mVm = vm;
             Log.i(TAG, "VM started, " + (mMemoryBytes >> 20) + " MiB");
         } catch (ReflectiveOperationException e) {
-            mStopped = true;
+            mRuns.ended(generation, "custom VM API");
             throw new IOException("custom VM API", e);
         } catch (Exception e) {
-            mStopped = true;
             // The VM manager's own reason (a refused label, scattered memory, no protected VMs) goes to the log in
             // full, with every cause.
-            mLastError = printable(causes(e));
-            Log.e(TAG, "VM start failed, " + (mMemoryBytes >> 20) + " MiB: " + mLastError, e);
+            String error = printable(causes(e));
+            mRuns.ended(generation, error);
+            Log.e(TAG, "VM start failed, " + (mMemoryBytes >> 20) + " MiB: " + error, e);
             throw new IOException("VM start: " + causes(e), e);
         }
     }
@@ -261,28 +255,23 @@ final class GuestVm implements Decoder.Vm {
     /** Why the last start failed, as the VM manager said it, or "". Cleared at every start. */
     @Override
     public String lastError() {
-        return mLastError;
+        return mRuns.lastError();
     }
 
     /** Debuggable builds only: a test holds the VM down (DebugBuild.DOWN_UNTIL). */
     @Override
     public boolean heldDown() {
         if (!DebugBuild.vmHeldDown()) return false;
-        mLastError = "held down for a test (" + DebugBuild.DOWN_UNTIL + ")";
+        mRuns.error("held down for a test (" + DebugBuild.DOWN_UNTIL + ")");
         return true;
     }
 
-    /** Whether the last link() handed back a connection made earlier (which may have died meanwhile). */
+    /** Drops only the link captured by this request, never another start or a later connection on the lane. */
     @Override
-    public synchronized boolean lastLinkReused(boolean small) {
-        return mLastReused[small ? 1 : 0];
-    }
-
-    /** Drops the lane's connection but keeps the VM: the next link() connects again. */
-    @Override
-    public synchronized void dropLink(boolean small) {
+    public synchronized void dropLink(boolean small, Decoder.Connection connection) {
         int lane = small ? 1 : 0;
-        if (mLinks[lane] != null) mLinks[lane].close();
+        if (mRuns.current() != connection.generation || mLinks[lane] != connection.link) return;
+        mLinks[lane].close();
         mLinks[lane] = null;
     }
 
@@ -294,34 +283,12 @@ final class GuestVm implements Decoder.Vm {
     /** Counts the VM's starts. */
     @Override
     public int generation() {
-        return mGeneration;
-    }
-
-    // A callback told that this VM start ended: on its own, unless this service had stopped it.
-    private void ended(int generation) {
-        synchronized (mEnds) {
-            if (mStopAsked != generation) mEndedOnItsOwn = generation;
-            mEnds.notifyAll();
-        }
+        return mRuns.current();
     }
 
     @Override
     public boolean endedOnItsOwn(int generation, long waitMillis) {
-        long until = SystemClock.uptimeMillis() + waitMillis;
-        synchronized (mEnds) {
-            for (;;) {
-                if (mEndedOnItsOwn == generation) return true;
-                if (mStopAsked == generation) return false;
-                long left = until - SystemClock.uptimeMillis();
-                if (left <= 0) return false;
-                try {
-                    mEnds.wait(left);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return false;
-                }
-            }
-        }
+        return mRuns.endedOnItsOwn(generation, waitMillis);
     }
 
     /** Whether this VM has the small lane (two lanes, two vCPUs or more). */

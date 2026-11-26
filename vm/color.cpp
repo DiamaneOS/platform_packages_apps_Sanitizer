@@ -14,12 +14,8 @@
  * limitations under the License.
  */
 
-// Colour: the pixels a worker hands back are in sRGB or in Display P3, and the header says which (proto.h
-// ColorSpace), so the caller builds its Bitmap in that colour space, as Android's own decode does for the same file
-// (SkAndroidCodec keeps the file's colour space). A file in sRGB or Display P3 is passed through untouched, which is
-// exactly Android's result. A file in another colour space is converted with skcms (Android's own colour library):
-// into Display P3 when its gamut reaches beyond sRGB, into sRGB otherwise. The profile comes from the file (an ICC
-// profile, or HEIF and AVIF CICP values), and a profile skcms cannot read leaves the pixels as sRGB, as before.
+// Named RGB profiles retain their encoded pixels and a bounded colour tag. Other readable profiles use skcms to
+// convert into Display P3 when their gamut reaches beyond sRGB, into sRGB otherwise. Only the VM parses ICC bytes.
 
 #include <string.h>
 
@@ -62,6 +58,39 @@ const skcms_ICCProfile* display_p3() {
     return &p3;
 }
 
+bool named_profile(uint32_t color, skcms_ICCProfile* profile) {
+    skcms_Init(profile);
+    skcms_TransferFunction transfer = {1, 1, 0, 0, 0, 0, 0};
+    skcms_Matrix3x3 matrix;
+    switch (color) {
+        case kColorAdobeRgb:
+            transfer.g = 2.2f;
+            matrix = {{{0.60974f, 0.20528f, 0.14919f},
+                       {0.31111f, 0.62567f, 0.06322f},
+                       {0.01947f, 0.06087f, 0.74457f}}};
+            break;
+        case kColorProPhotoRgb:
+            transfer = {1.8f, 1, 0, 1.0f / 16, 0.031248f, 0, 0};
+            if (!skcms_PrimariesToXYZD50(0.7347f, 0.2653f, 0.1596f, 0.8404f,
+                    0.0366f, 0.0001f, 0.34567f, 0.35850f, &matrix)) return false;
+            break;
+        case kColorBt2020:
+            transfer = {1.0f / 0.45f, 1.0f / 1.0993f, 0.0993f / 1.0993f,
+                        1.0f / 4.5f, 0.08145f, 0, 0};
+            if (!skcms_PrimariesToXYZD50(0.708f, 0.292f, 0.170f, 0.797f,
+                    0.131f, 0.046f, 0.3127f, 0.3290f, &matrix)) return false;
+            break;
+        case kColorLinearSrgb:
+            matrix = skcms_sRGB_profile()->toXYZD50;
+            break;
+        default:
+            return false;
+    }
+    skcms_SetTransferFunction(profile, &transfer);
+    skcms_SetXYZD50(profile, &matrix);
+    return true;
+}
+
 // True when some colour of src lies outside sRGB: its primaries, converted to sRGB without clamping, leave [0, 1].
 bool wider_than_srgb(const skcms_ICCProfile* src) {
     const uint8_t primaries[9] = {255, 0, 0, 0, 255, 0, 0, 0, 255};
@@ -86,6 +115,14 @@ void use_profile(const skcms_ICCProfile& src) {
     if (skcms_ApproximatelyEqualProfiles(&src, display_p3())) {
         gColorSpace = kColorDisplayP3;
         return;
+    }
+    const uint32_t namedColors[] = {kColorAdobeRgb, kColorProPhotoRgb, kColorBt2020, kColorLinearSrgb};
+    for (uint32_t color : namedColors) {
+        skcms_ICCProfile named;
+        if (named_profile(color, &named) && skcms_ApproximatelyEqualProfiles(&src, &named)) {
+            gColorSpace = color;
+            return;
+        }
     }
     bool wide = wider_than_srgb(&src);
     const skcms_ICCProfile* dst = wide ? display_p3() : skcms_sRGB_profile();
@@ -125,7 +162,17 @@ void color_from_icc(const uint8_t* icc, size_t len) {
 }
 
 void color_from_cicp(uint32_t primaries, uint32_t transfer) {
-    // HDR transfers (PQ 16, HLG 18) are not converted here: such pixels stay as decoded, in sRGB, as before.
+    if (primaries == 9 && (transfer == 16 || transfer == 18)) {
+        gXform.active = false;
+        gColorSpace = transfer == 16 ? kColorBt2020Pq : kColorBt2020Hlg;
+        return;
+    }
+    if (primaries == 1 && transfer == 8) {
+        gXform.active = false;
+        gColorSpace = kColorLinearSrgb;
+        return;
+    }
+    // Other HDR primaries need a general colour description rather than a different named tag.
     if (transfer == 16 || transfer == 18) return;
     skcms_ICCProfile p;
     skcms_Init(&p);
@@ -165,6 +212,14 @@ void color_apply(uint8_t* row, uint32_t w, bool premultiplied) {
     skcms_AlphaFormat a = premultiplied ? skcms_AlphaFormat_PremulAsEncoded : skcms_AlphaFormat_Unpremul;
     skcms_Transform(row, skcms_PixelFormat_RGBA_8888, a, &gXform.src, row, skcms_PixelFormat_RGBA_8888, a,
                     gXform.dst, w);
+}
+
+void color_apply16(uint8_t* row, uint32_t w, bool premultiplied) {
+    if (!gXform.active) return;
+    const skcms_AlphaFormat alpha = premultiplied ? skcms_AlphaFormat_PremulAsEncoded
+                                                : skcms_AlphaFormat_Unpremul;
+    skcms_Transform(row, skcms_PixelFormat_RGBA_16161616LE, alpha, &gXform.src,
+                    row, skcms_PixelFormat_RGBA_16161616LE, alpha, gXform.dst, w);
 }
 
 void color_warm_up() {

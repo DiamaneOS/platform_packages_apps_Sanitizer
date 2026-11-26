@@ -123,7 +123,7 @@ final class IsolationChecks {
             }
             Decoder.Request q = new Decoder.Request(GuestLink.OP_THUMBNAIL, 8, 8, file, file.length, file.length,
                     lane, urgent, HostChecks.FAR).forUser(user);
-            Decoder.Request r = d.run(shared ? q.sharedImage() : q);
+            Decoder.Request r = HostChecks.taken(d.run(shared ? q.sharedImage() : q));
             status[at] = r.status;
             if (r.answer != null && r.sentTo() >= 0) {
                 synchronized (IsolationChecks.class) {
@@ -211,7 +211,7 @@ final class IsolationChecks {
             for (Thread t : threads) t.join(60000);
             String b2 = broken();
             check("isolation: both lanes, two users, a VM start with per-user content answers only its user",
-                    b2 == null && HostChecks.allOk(st) && d.held() == 0, (b2 != null ? b2 + ", " : "")
+                    b2 == null && HostChecks.allOk(st) && HostChecks.idleHeld(d) == 0, (b2 != null ? b2 + ", " : "")
                             + "owners answered per user of per-user content " + answeredAfterPerUser()
                             + ", switches " + d.switches() + ", statuses ok " + HostChecks.allOk(st));
         } finally {

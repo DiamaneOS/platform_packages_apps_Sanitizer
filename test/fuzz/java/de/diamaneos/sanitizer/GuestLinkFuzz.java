@@ -436,11 +436,13 @@ public final class GuestLinkFuzz {
 
     /**
      * The largest payload vm/proto.h allows for this op's checked header, on the small lane's link (small) or the big
-     * lane's. The small lane's replies are at most a megapixel, and it answers no frames: -1, nothing kept.
+     * lane's. Small pixel replies are at most a megapixel, but probe dimensions describe the source. No small frames.
      */
     static long maxPayload(Call c, byte[] h, boolean small) {
         long w = le32(h, 12) & 0xffffffffL, hh = le32(h, 16) & 0xffffffffL;
-        if (small && (c.op == GuestLink.OP_FRAMES || w * hh > GuestLink.SMALL_MAX_PIXELS)) return -1;
+        if (small && c.op == GuestLink.OP_FRAMES) return -1;
+        if (small && (c.op == GuestLink.OP_THUMBNAIL || c.op == GuestLink.OP_REGION || c.op == GuestLink.OP_HOOK)
+                && w * hh > GuestLink.SMALL_MAX_PIXELS) return -1;
         switch (c.op) {
             case GuestLink.OP_THUMBNAIL:
                 return w * hh * 4 + GuestLink.GAIN_BLOCK_BYTES + 4 * Math.min(w * hh, GuestLink.MAX_GAIN_PIXELS);
@@ -495,7 +497,7 @@ public final class GuestLinkFuzz {
             check(!a.noBudget || st == GuestLink.INTERNAL, "no budget as " + st);
             return;
         }
-        check(a.colorSpace == GuestLink.COLOR_SRGB || a.colorSpace == GuestLink.COLOR_DISPLAY_P3, "colour space");
+        check(a.colorSpace >= GuestLink.COLOR_SRGB && a.colorSpace <= GuestLink.COLOR_LINEAR_SRGB, "colour space");
         boolean anyFormat = a.format >= GuestLink.FORMAT_JPEG && a.format <= GuestLink.FORMAT_WBMP;
         long px = (long) a.width * a.height;
         switch (c.op) {
@@ -507,7 +509,8 @@ public final class GuestLinkFuzz {
                 check(a.extra == 0 || a.extra == 1 && (a.format == GuestLink.FORMAT_GIF || a.format == GuestLink.FORMAT_WEBP
                         || a.format == GuestLink.FORMAT_PNG || a.format == GuestLink.FORMAT_HEIF
                         || a.format == GuestLink.FORMAT_AVIF), "animated " + a.format);
-                check(a.colorSpace == GuestLink.COLOR_SRGB, "probe colour space");
+                check(a.colorSpace >= GuestLink.COLOR_SRGB && a.colorSpace <= GuestLink.COLOR_LINEAR_SRGB,
+                        "probe colour space");
                 break;
             case GuestLink.OP_FRAMES: {
                 check(!small, "frames from the small lane");
@@ -617,8 +620,10 @@ public final class GuestLinkFuzz {
         int[] replied = {0};
         // Policy 6: no budget, and the call's deadline passes at a byte of the stream.
         int timeoutAt = policy == 6 ? in.u16() : Integer.MAX_VALUE;
-        int calls = 1 + ((mode >> 6) % 3);
-        boolean small = mode >> 6 == 3; // the small lane's link (one call), the only one that may answer BIG_LANE
+        // 1 to 3 calls on the big lane's link, or 2 on the small lane's, the only one that may answer BIG_LANE: a
+        // second call shows whether the link was kept.
+        boolean small = mode >> 6 == 3;
+        int calls = small ? 2 : 1 + (mode >> 6);
         Call[] plan = new Call[calls];
         for (int i = 0; i < calls; i++) plan[i] = plan(in);
         byte[] stream;

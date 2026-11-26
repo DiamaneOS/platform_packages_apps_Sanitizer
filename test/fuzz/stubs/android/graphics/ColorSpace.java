@@ -18,7 +18,7 @@ package android.graphics;
 
 /** Host stub, so that DecodeChecks compiles off the device. */
 public abstract class ColorSpace {
-    public enum Named { SRGB, DISPLAY_P3 }
+    public enum Named { SRGB, DISPLAY_P3, ADOBE_RGB, PRO_PHOTO_RGB, BT2020, BT2020_HLG, BT2020_PQ, LINEAR_SRGB }
 
     public static ColorSpace get(Named name) {
         throw new UnsupportedOperationException("host stub");

@@ -123,6 +123,7 @@ final class FdChannel implements GuestLink.Channel {
         static final int NO_MEMORY = 2; // the service holds too much right now: try again later
         static final int LATER = 3; // the read did not finish in time or had to wait its turn: try again later
         static final int UNREADABLE = 4; // a read failed (an I/O error, a file that changed): try again later
+        static final int OFFSET = 5; // a regular file not at its start: refused, a verdict on the request
 
         int status;
         byte[] data;
@@ -154,12 +155,26 @@ final class FdChannel implements GuestLink.Channel {
             };
 
     /**
+     * The one rule for where a regular file is read: from its start, the whole file. Its descriptor must stand at
+     * offset 0, else it is refused (OFFSET): every caller hands a file over at offset 0, and a part of a file as a
+     * pipe or a memory file. True when the file may be read.
+     */
+    private boolean atStart() {
+        try {
+            return Os.lseek(mFd, 0, OsConstants.SEEK_CUR) == 0;
+        } catch (ErrnoException e) {
+            return false;
+        }
+    }
+
+    /**
      * A large regular JPEG or PNG on a local file system, as a source the decoder sends to the VM in pieces, never
-     * held whole. Its SHA-256 is read first (the cache key). Null when the file is not one to stream: not regular,
-     * not starting with a JPEG or PNG signature (only those decode as a stream, the rest is refused above maxBuffered
-     * without reading it), within maxBuffered (read into memory as before), above maxStreamed, or not on a device
-     * the mount table names as f2fs, ext4 or erofs (FUSE, removable media and anything unknown can stall a read
-     * without end, and the decoder thread must not). Runs on a reader thread, like readInput.
+     * held whole. A regular file not at its start is refused (atStart). Its SHA-256 is read first (the cache key).
+     * UNREADABLE when its type cannot be told (fstat fails). Null when the file is not one to stream: not regular, not starting with a JPEG or PNG signature (only those
+     * decode as a stream, the rest is refused above maxBuffered without reading it), within maxBuffered (read into
+     * memory as before), above maxStreamed, or not on a device the mount table names as f2fs, ext4 or erofs (FUSE,
+     * removable media and anything unknown can stall a read without end, and the decoder thread must not). Runs on
+     * a reader thread, like readInput.
      */
     Input streamInput(long maxBuffered, long maxStreamed, long deadline, Decoder budget, String lane) {
         long size;
@@ -168,12 +183,20 @@ final class FdChannel implements GuestLink.Channel {
         try {
             StructStat st = Os.fstat(mFd);
             if (!OsConstants.S_ISREG(st.st_mode)) return null;
+            if (!atStart()) {
+                Input refused = new Input();
+                refused.status = Input.OFFSET;
+                return refused;
+            }
             size = st.st_size;
             dev = st.st_dev;
             id = st.st_dev + ":" + st.st_ino + ":" + st.st_size + ":" + st.st_ctim.tv_sec + "." + st.st_ctim.tv_nsec
                     + ":" + st.st_mtim.tv_sec + "." + st.st_mtim.tv_nsec;
         } catch (ErrnoException e) {
-            return null;
+            // Its type cannot be told: not read at all, here or as a stream.
+            Input unreadable = new Input();
+            unreadable.status = Input.UNREADABLE;
+            return unreadable;
         }
         if (size <= maxBuffered || size > maxStreamed || !onLocalDevice(dev) || !jpegOrPng()) return null;
         Input in = new Input();
@@ -342,24 +365,27 @@ final class FdChannel implements GuestLink.Channel {
      * Reads the stream, at most max bytes, taking every buffer from the lane's budget before it is allocated. With
      * prefix, a longer stream is cut at max instead of refused (a probe needs only the header). A regular file is read
      * into one buffer of its size. On OK the caller owns input.reserved (charged to lane) and gives it back. Blocking
-     * reads (FUSE files) are bounded by the caller, which runs this on a reader thread with a deadline.
+     * reads (FUSE files) are bounded by the caller, which runs this on a reader thread with a deadline. A regular file
+     * not at its start is refused (atStart).
      */
     Input readInput(int max, boolean prefix, long deadline, Decoder budget, String lane) {
         Input in = new Input();
         long size = -1;
-        // A regular file is read at offsets from where it stands (pread), never moving its offset, which every copy
-        // of the descriptor shares: two requests for the same file never read each other's bytes.
-        long base = -1;
+        // A regular file is read at offsets from its start (pread), never moving its offset, which every copy of the
+        // descriptor shares: two requests for the same file never read each other's bytes. Only a descriptor known
+        // not to be a regular file is read as a stream: one whose type cannot be told is not read at all.
+        boolean regular;
         try {
             StructStat st = Os.fstat(mFd);
-            if (OsConstants.S_ISREG(st.st_mode)) {
-                size = st.st_size;
-                base = Os.lseek(mFd, 0, OsConstants.SEEK_CUR);
-            }
-        } catch (ErrnoException ignored) {
-            // read as a stream
-            size = -1;
-            base = -1;
+            regular = OsConstants.S_ISREG(st.st_mode);
+            if (regular) size = st.st_size;
+        } catch (ErrnoException e) {
+            in.status = Input.UNREADABLE;
+            return in;
+        }
+        if (regular && !atStart()) {
+            in.status = Input.OFFSET;
+            return in;
         }
         if (size > max && !prefix) {
             in.status = Input.TOO_LARGE;
@@ -392,7 +418,7 @@ final class FdChannel implements GuestLink.Channel {
                     reserved -= buf.length;
                     buf = grown;
                 }
-                int k = base >= 0 ? pread(buf, used, buf.length - used, base + used, deadline)
+                int k = regular ? pread(buf, used, buf.length - used, used, deadline)
                         : read(buf, used, buf.length - used, deadline);
                 if (k <= 0) break;
                 used += k;

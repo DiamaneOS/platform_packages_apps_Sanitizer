@@ -78,6 +78,12 @@ final class GuestLink implements Closeable {
     // A thumbnail's colour space (vm/proto.h ColorSpace, IDecodeService.COLOR_SPACE_*).
     static final int COLOR_SRGB = 0;
     static final int COLOR_DISPLAY_P3 = 1;
+    static final int COLOR_ADOBE_RGB = 2;
+    static final int COLOR_PRO_PHOTO_RGB = 3;
+    static final int COLOR_BT2020 = 4;
+    static final int COLOR_BT2020_HLG = 5;
+    static final int COLOR_BT2020_PQ = 6;
+    static final int COLOR_LINEAR_SRGB = 7;
 
     // The contract's FORMAT_* values (IDecodeService), all of which the VM reads.
     static final int FORMAT_JPEG = 1;
@@ -97,6 +103,8 @@ final class GuestLink implements Closeable {
     static final int MAX_BUFFERED_BYTES = 32 << 20;
     static final int MAX_DIMENSION = 65535;
     static final int MAX_PIXELS = 8 << 20;
+    static final int WIDE_PIXELS = 0x100;
+    static final int PROBE_METADATA = 1 << 17;
 
     static final int HEADER_BYTES = 32;
     static final int END_BYTES = 8;
@@ -195,6 +203,9 @@ final class GuestLink implements Closeable {
         int height;
         int extra; // probe: animated, thumbnail: rotation
         boolean mirrored; // thumbnail: mirrored left to right before the turn
+        int pixelFormat;
+        int bitDepth = 8;
+        boolean hasAlpha = true;
         int colorSpace; // thumbnail and frames: COLOR_SRGB or COLOR_DISPLAY_P3 (vm/proto.h ColorSpace)
         int loops; // frames: how often the animation plays, 0 forever
         int gainWidth, gainHeight; // thumbnail: an Ultra HDR gain map's size, 0 when there is none
@@ -277,6 +288,16 @@ final class GuestLink implements Closeable {
         return call(OP_THUMBNAIL, maxWidth, maxHeight, file, len, 0, deadlineMillis);
     }
 
+    Answer thumbnail(Source source, int width, int height, int pixelFormat, long deadline) throws IOException {
+        if (pixelFormat < 0 || pixelFormat > 1) throw new IllegalArgumentException("pixel format");
+        return call(OP_THUMBNAIL, width, height, pixelFormat, 0, 0, source, deadline);
+    }
+
+    Answer thumbnail(byte[] file, int len, int width, int height, int pixelFormat, long deadline) throws IOException {
+        if (file == null || len < 0 || len > file.length || len > MAX_INPUT_BYTES) throw new IllegalArgumentException("input length");
+        return thumbnail(source(file, len), width, height, pixelFormat, deadline);
+    }
+
     /** Any operation, with the file sent from a source in pieces. */
     Answer call(int op, int arg0, int arg1, Source src, long deadlineMillis) throws IOException {
         return call(op, arg0, arg1, src, deadlineMillis, true);
@@ -309,6 +330,20 @@ final class GuestLink implements Closeable {
             throws IOException {
         if (!regionArgsOk(left, top, width, height, sample)) throw new IllegalArgumentException("region");
         return call(OP_REGION, left, top, width, height, sample, src, deadlineMillis);
+    }
+
+    Answer region(Source source, int left, int top, int width, int height, int sample, int pixelFormat,
+            long deadline) throws IOException {
+        if (!regionArgsOk(left, top, width, height, sample) || pixelFormat < 0 || pixelFormat > 1) {
+            throw new IllegalArgumentException("region format");
+        }
+        return call(OP_REGION, left, top, width, height, sample | (pixelFormat << 16), source, deadline);
+    }
+
+    Answer region(byte[] file, int len, int left, int top, int width, int height, int sample, int pixelFormat,
+            long deadline) throws IOException {
+        if (file == null || len < 0 || len > file.length || len > MAX_INPUT_BYTES) throw new IllegalArgumentException("input length");
+        return region(source(file, len), left, top, width, height, sample, pixelFormat, deadline);
     }
 
     /** An animation's frames, each fitting maxWidth x maxHeight (GIF and WebP). */
@@ -385,11 +420,18 @@ final class GuestLink implements Closeable {
             a.height = h.getInt();
             a.extra = h.getInt();
             int payload = h.getInt();
-            a.colorSpace = h.getInt();
+            final int colorWord = h.getInt();
+            a.pixelFormat = (colorWord & WIDE_PIXELS) != 0 ? 1 : 0;
+            a.colorSpace = colorWord & ~WIDE_PIXELS;
+            final int requestedFormat = op == OP_THUMBNAIL ? arg2 : op == OP_REGION ? arg4 >>> 16 : 0;
+            check(a.pixelFormat == 0 || (a.status == OK && (op == OP_THUMBNAIL || op == OP_REGION)),
+                    "wide operation");
+            check(a.status != OK || a.pixelFormat == requestedFormat, "reply pixel format");
             check(magic == REPLY_MAGIC, "reply header");
-            // Only a thumbnail's pixels have a colour space other than sRGB.
-            check(a.colorSpace == COLOR_SRGB || (a.colorSpace == COLOR_DISPLAY_P3 && a.status == OK
-                    && (op == OP_THUMBNAIL || op == OP_HOOK || op == OP_FRAMES || op == OP_REGION)), "colour space");
+            // Only successful image replies carry a nondefault named colour tag.
+            check(a.colorSpace >= COLOR_SRGB && a.colorSpace <= COLOR_LINEAR_SRGB
+                    && (a.colorSpace == COLOR_SRGB || (a.status == OK && (op == OP_PROBE
+                    || op == OP_THUMBNAIL || op == OP_HOOK || op == OP_FRAMES || op == OP_REGION))), "colour space");
             if (mOnReply != null) {
                 Runnable r = mOnReply;
                 mOnReply = null;
@@ -412,6 +454,15 @@ final class GuestLink implements Closeable {
                 case OP_PROBE:
                     checkFormat(a.format);
                     checkSize(a.width, a.height, MAX_DIMENSION, MAX_DIMENSION);
+                    if (a.extra > 1) {
+                        check((a.extra & ~(1 | (31 << 8) | (1 << 16) | PROBE_METADATA)) == 0
+                                && (a.extra & PROBE_METADATA) != 0, "probe metadata flags");
+                        a.bitDepth = (a.extra >>> 8) & 31;
+                        check(a.bitDepth == 1 || a.bitDepth == 2 || a.bitDepth == 4 || a.bitDepth == 8
+                                || a.bitDepth == 10 || a.bitDepth == 12 || a.bitDepth == 16, "source depth");
+                        a.hasAlpha = (a.extra & (1 << 16)) != 0;
+                        a.extra &= 1;
+                    }
                     // Only GIF, WebP, PNG (APNG), HEIF and AVIF can be animated.
                     check(a.extra == 0 || (a.extra == 1 && mayBeAnimated(a.format)), "animated");
                     check(payload == 0, "probe payload");
@@ -428,8 +479,8 @@ final class GuestLink implements Closeable {
                         // A region: never turned, at most the reply size its request allows, no gain map.
                         checkFormat(a.format);
                         check(a.extra == 0, "region rotation");
-                        checkSize(a.width, a.height, regionOut(arg2, arg4), regionOut(arg3, arg4));
-                        check(payload == a.width * a.height * 4, "region pixel length");
+                        checkSize(a.width, a.height, regionOut(arg2, arg4 & 0xffff), regionOut(arg3, arg4 & 0xffff));
+                        check(payload == a.width * a.height * (a.pixelFormat == 1 ? 8 : 4), "region pixel length");
                     } else if (op == OP_THUMBNAIL) {
                         checkFormat(a.format);
                         // The box is for the image as shown: turned by 90 or 270 degrees, the stored image fits it
@@ -439,14 +490,14 @@ final class GuestLink implements Closeable {
                     } else {
                         check(a.width >= 1 && a.width <= 2 && a.height == 1, "hook size");
                     }
-                    check((long) a.width * a.height <= MAX_PIXELS, "pixels");
+                    check((long) a.width * a.height <= (a.pixelFormat == 1 ? MAX_PIXELS / 2 : MAX_PIXELS), "pixels");
                     check(!mSmall || (long) a.width * a.height <= SMALL_MAX_PIXELS, "small lane pixels");
-                    int baseBytes = a.width * a.height * 4;
+                    int baseBytes = a.width * a.height * (a.pixelFormat == 1 ? 8 : 4);
                     // The base pixels, or (Ultra HDR, thumbnails only) the base pixels, the gain block and the gain
                     // map, whose length the block gives and is checked below. A gain map is at most the base image's
                     // size and MAX_GAIN_PIXELS.
                     long gainMax = 4L * Math.min((long) a.width * a.height, MAX_GAIN_PIXELS);
-                    check(payload == baseBytes || (op == OP_THUMBNAIL && payload > baseBytes + GAIN_BLOCK_BYTES
+                    check(payload == baseBytes || (a.pixelFormat == 0 && op == OP_THUMBNAIL && payload > baseBytes + GAIN_BLOCK_BYTES
                             && payload <= baseBytes + GAIN_BLOCK_BYTES + gainMax), "pixel length");
                     if (mBudget != null && !mBudget.reserve(mLane, payload)) {
                         // No memory for these pixels now: read past them, keep the link, answer "try later".
@@ -484,7 +535,8 @@ final class GuestLink implements Closeable {
                         bad.status = endStatus;
                         return bad;
                     }
-                    checkPremultiplied(pixels);
+                    if (a.pixelFormat == 1) checkPremultipliedWide(pixels);
+                    else checkPremultiplied(pixels);
                     if (a.gainPixels != null) {
                         for (int i = 3; i < a.gainPixels.length; i += 4) {
                             check(a.gainPixels[i] == (byte) 255, "gain alpha");
@@ -562,6 +614,21 @@ final class GuestLink implements Closeable {
      * The gain block into a, checked against the base and the gain part's length (block and map). Null when it holds,
      * else what it broke.
      */
+    private static int halfWord(byte[] pixels, int at) {
+        return (pixels[at] & 255) | ((pixels[at + 1] & 255) << 8);
+    }
+
+    private static void checkPremultipliedWide(byte[] pixels) throws ProtocolException {
+        check(pixels.length % 8 == 0, "wide pixel length");
+        for (int at = 0; at < pixels.length; at += 8) {
+            final int alpha = halfWord(pixels, at + 6);
+            check(alpha <= 0x3c00, "wide alpha");
+            for (int channel = 0; channel < 3; channel++) {
+                check(halfWord(pixels, at + channel * 2) <= alpha, "wide premultiplied colour");
+            }
+        }
+    }
+
     private String readGainBlock(Answer a, int gainPart, long deadline) throws IOException {
         ByteBuffer g = readExact(GAIN_BLOCK_BYTES, deadline);
         if (g.getInt() != GAIN_MAGIC) return "gain block";

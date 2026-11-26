@@ -16,13 +16,8 @@
 
 package de.diamaneos.sanitizer;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.function.Predicate;
 
 /**
@@ -38,6 +33,15 @@ import java.util.function.Predicate;
  * <p>Thread-safe. Jobs are taken by one worker thread with {@link #take} or {@link #poll}.
  */
 final class Scheduler {
+    // Host checks only: a fault while removing an unused lane entry after dequeue.
+    static volatile Runnable sCleanupForTest;
+    // Host checks only: a fault before each fallible admission step.
+    static volatile java.util.function.IntConsumer sAdmissionForTest;
+    private static void admission(int point) {
+        java.util.function.IntConsumer fault = sAdmissionForTest;
+        if (fault != null) fault.accept(point);
+    }
+
     static final int MAX_PER_LANE = 32;
     static final int MAX_TOTAL = 256;
     /** A job that holds no user's image (a ping, the service's own test images): it may run in any user's VM. */
@@ -57,6 +61,7 @@ final class Scheduler {
         /** When it was queued. */
         long queuedAt;
         private boolean mDone;
+        private boolean mAbandoned; // its waiter gave up before it was done: nobody takes its result
 
         Job(String lane, boolean userWaiting, long deadline) {
             this.lane = lane == null ? "" : lane;
@@ -67,18 +72,37 @@ final class Scheduler {
         /** Runs on the worker thread. */
         abstract void run();
 
-        synchronized void finish() {
+        /**
+         * Marks the job done. True when its waiter takes its result, false when the waiter gave up before (then the
+         * worker gives back what the result holds). Decided under the job's lock, with await and abandon.
+         */
+        synchronized boolean finish() {
             mDone = true;
             notifyAll();
+            return !mAbandoned;
         }
 
-        /** Waits until the job ran or the deadline passed. Returns true when it ran. */
+        /** Waits until the job ran or the deadline passed. Returns true when it ran: its result is the waiter's. */
         synchronized boolean await(Clock clock) throws InterruptedException {
             while (!mDone) {
                 long left = deadline - clock.now();
-                if (left <= 0) return false;
+                if (left <= 0) {
+                    mAbandoned = true;
+                    return false;
+                }
                 wait(left);
             }
+            return true;
+        }
+
+        synchronized boolean abandoned() {
+            return mAbandoned;
+        }
+
+        /** The waiter gives up (interrupted). False when the job was done already: its result is the waiter's. */
+        synchronized boolean abandon() {
+            if (mDone) return false;
+            mAbandoned = true;
             return true;
         }
     }
@@ -87,34 +111,44 @@ final class Scheduler {
         long now();
     }
 
-    // Insertion-ordered so turns rotate: a served lane moves to the end.
-    private final LinkedHashMap<String, ArrayDeque<Job>> mWaiting = new LinkedHashMap<>();
-    private final LinkedHashMap<String, ArrayDeque<Job>> mBackground = new LinkedHashMap<>();
-    private final Map<String, Integer> mPerLane = new HashMap<>();
+    // Bounded slots are allocated before any caller can submit charged input. Admission, removal and rotation
+    // thereafter change only references and primitives under this monitor. No metadata outlives the jobs it holds.
+    private final Job[] mJobs = new Job[MAX_TOTAL];
+    private final long[] mTickets = new long[MAX_TOTAL];
+    private final long[] mTurns = new long[MAX_TOTAL];
+    private long mArrival, mRotation;
     private int mTotal;
-    // Waiting jobs served in a row while background jobs wait. After WAITING_BURST of them one background job goes
-    // first, so background work (scan sizes, special formats) is never starved by a steady stream of waiting ones.
     static final int WAITING_BURST = 4;
     private int mWaitingInRow;
 
-    Scheduler() {
-    }
+    Scheduler() {}
 
-    /** Queues the job. False when its lane or the whole queue is full. */
+    /** True transfers the job to this queue. Every throwing or false return leaves it with the submitter. */
     synchronized boolean offer(Job job) {
-        int lane = mPerLane.getOrDefault(job.lane, 0);
-        if (lane >= MAX_PER_LANE || mTotal >= MAX_TOTAL) return false;
-        (job.userWaiting ? mWaiting : mBackground).computeIfAbsent(job.lane, k -> new ArrayDeque<>()).add(job);
-        mPerLane.put(job.lane, lane + 1);
+        admission(0);
+        if (mTotal >= MAX_TOTAL) return false;
+        int lane = 0;
+        int free = -1;
+        long turn = -1;
+        for (int i = 0; i < MAX_TOTAL; i++) {
+            Job old = mJobs[i];
+            if (old == null) { free = i; continue; }
+            if (old == job) return false;
+            if (old.lane.equals(job.lane)) {
+                lane++;
+                if (old.userWaiting == job.userWaiting) turn = mTurns[i];
+            }
+        }
+        if (lane >= MAX_PER_LANE) return false;
+        // Commit starts here. All storage already exists and the monitor excludes every observer.
+        mTickets[free] = ++mArrival;
+        mTurns[free] = turn >= 0 ? turn : ++mRotation;
+        mJobs[free] = job;
         mTotal++;
         notifyAll();
         return true;
     }
 
-    /**
-     * The next job, waiting for one. A job whose deadline passed is returned too: the worker completes it as
-     * unavailable and releases what it holds, so nothing leaves the queue without an answer.
-     */
     synchronized Job take() throws InterruptedException {
         for (;;) {
             Job job = poll(j -> true);
@@ -123,67 +157,55 @@ final class Scheduler {
         }
     }
 
-    /**
-     * The next job that {@code allowed} lets through, without waiting, in the order take() would hand jobs out (a
-     * job the filter holds back keeps its place). Null when there is none.
-     */
-    synchronized Job poll(Predicate<Job> allowed) {
+    synchronized Job poll(Predicate<Job> allowed) { return poll(allowed, null); }
+
+    /** The production claim is a field assignment before allocation-free queue removal. */
+    synchronized Job poll(Predicate<Job> allowed, java.util.function.Consumer<Job> claim) {
         Job job = null;
-        if (mWaitingInRow >= WAITING_BURST) job = next(mBackground, allowed);
-        if (job == null) job = next(mWaiting, allowed);
-        if (job == null) job = next(mBackground, allowed);
-        if (job != null) mWaitingInRow = job.userWaiting ? mWaitingInRow + 1 : 0;
+        if (mWaitingInRow >= WAITING_BURST) job = next(false, allowed, claim);
+        if (job == null) job = next(true, allowed, claim);
+        if (job == null) job = next(false, allowed, claim);
+        if (job != null) mWaitingInRow = job.userWaiting ? Math.min(mWaitingInRow + 1, WAITING_BURST) : 0;
         return job;
     }
 
-    /** A job whose deadline passed, of any user, without waiting: it is answered "unavailable" and never runs. */
-    synchronized Job pollExpired(long now) {
-        Job job = next(mWaiting, j -> j.deadline <= now);
-        return job != null ? job : next(mBackground, j -> j.deadline <= now);
+    synchronized Job pollExpired(long now) { return pollExpired(now, null); }
+
+    synchronized Job pollExpired(long now, java.util.function.Consumer<Job> claim) {
+        Predicate<Job> expired = j -> j.deadline <= now || j.abandoned();
+        Job job = next(true, expired, claim);
+        return job != null ? job : next(false, expired, claim);
     }
 
-    /** A copy of every queued job, for the decoder's choice of the VM's user. */
+    /** An observational snapshot. Allocation failure leaves the live queue unchanged. */
     synchronized List<Job> queued() {
         List<Job> all = new ArrayList<>(mTotal);
-        for (ArrayDeque<Job> q : mWaiting.values()) all.addAll(q);
-        for (ArrayDeque<Job> q : mBackground.values()) all.addAll(q);
+        for (Job job : mJobs) if (job != null) all.add(job);
         return all;
     }
 
-    synchronized int size() {
-        return mTotal;
-    }
+    synchronized int size() { return mTotal; }
 
-    // The first job the filter allows, from the first lane that has one. That lane goes to the back.
-    private Job next(LinkedHashMap<String, ArrayDeque<Job>> lanes, Predicate<Job> allowed) {
-        String key = null;
-        ArrayDeque<Job> q = null;
-        Job job = null;
-        for (Map.Entry<String, ArrayDeque<Job>> e : lanes.entrySet()) {
-            for (Iterator<Job> jt = e.getValue().iterator(); jt.hasNext(); ) {
-                Job j = jt.next();
-                if (allowed.test(j)) {
-                    jt.remove();
-                    job = j;
-                    break;
-                }
-            }
-            if (job != null) {
-                key = e.getKey();
-                q = e.getValue();
-                break;
-            }
+    private Job next(boolean waiting, Predicate<Job> allowed, java.util.function.Consumer<Job> claim) {
+        int best = -1;
+        for (int i = 0; i < MAX_TOTAL; i++) {
+            Job job = mJobs[i];
+            if (job == null || job.userWaiting != waiting || !allowed.test(job)) continue;
+            if (best < 0 || mTurns[i] < mTurns[best]
+                    || mTurns[i] == mTurns[best] && mTickets[i] < mTickets[best]) best = i;
         }
-        if (job == null) return null;
-        lanes.remove(key);
-        if (!q.isEmpty()) lanes.put(key, q); // to the back: the other lanes go first
-        int left = mPerLane.get(job.lane) - 1;
-        if (left == 0) {
-            mPerLane.remove(job.lane);
-        } else {
-            mPerLane.put(job.lane, left);
-        }
+        if (best < 0) return null;
+        Job job = mJobs[best];
+        if (claim != null) claim.accept(job);
+        mJobs[best] = null;
         mTotal--;
+        long turn = ++mRotation;
+        for (int i = 0; i < MAX_TOTAL; i++) {
+            Job other = mJobs[i];
+            if (other != null && other.userWaiting == waiting && other.lane.equals(job.lane)) mTurns[i] = turn;
+        }
+        Runnable fault = sCleanupForTest;
+        if (fault != null) fault.run();
         return job;
     }
 }

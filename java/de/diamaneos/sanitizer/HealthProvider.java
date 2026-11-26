@@ -73,11 +73,14 @@ public final class HealthProvider extends ContentProvider {
         pw.println(ok ? "health ok" : "health FAIL");
     }
 
-    // Each run its own lane, past the cache, so every check reaches the VM.
+    // Each run its own lane, past the cache, so every check reaches the VM. The answer's pixels go back to the budget
+    // at once: the check only looks at their size.
     private static Decoder.Request call(Decoder d, int op, int a, int b, byte[] file, long millis) {
         d.clearCache();
-        return d.run(new Decoder.Request(op, a, b, file, file == null ? 0 : file.length, 0, "health", true,
-                SystemClock.uptimeMillis() + millis).forUser(Decoder.ANY_USER));
+        Decoder.Request r = d.run(new Decoder.Request(op, a, b, file, file == null ? 0 : file.length, 0, "health",
+                true, SystemClock.uptimeMillis() + millis).forUser(Decoder.ANY_USER));
+        r.releaseCharge();
+        return r;
     }
 
     private static String describe(Decoder.Request r) {

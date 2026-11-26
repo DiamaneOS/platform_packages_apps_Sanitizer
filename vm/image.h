@@ -112,6 +112,8 @@ void color_apply(uint8_t* row, uint32_t w, bool premultiplied);
 void color_warm_up();                                     // in the broker, before any fork
 // The image is mirrored left to right before its turn (EXIF 2, 4, 5, 7, HEIF imir): scaler_push reverses each row.
 extern bool gFlip;
+extern bool gWidePixels;
+void color_apply16(uint8_t* row, uint32_t w, bool premultiplied);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Scaling (decoder_vm.cpp): rows in, one at a time, straight RGBA unless premultiplied is set, premultiplied RGBA out,
@@ -219,6 +221,9 @@ bool start_output(Scaler* s, uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t m
 // What a decoder reports besides success. Set by the decoder, read by the worker.
 
 struct Outcome {
+    uint32_t sourceError = 0;
+    uint32_t bitDepth = 8;
+    bool hasAlpha = true;
     bool animated;     // probe: more than one frame
     bool unsupported;  // a valid file of a kind the VM does not decode (answered UNSUPPORTED, not INVALID)
     bool jpegPreview;  // a raw file decoded as its JPEG preview: reported as a JPEG, as Skia's codec for it

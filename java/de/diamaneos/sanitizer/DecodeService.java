@@ -36,15 +36,8 @@ import de.diamaneos.sanitizer.decode.ImageInfo;
 import de.diamaneos.sanitizer.decode.Thumbnail;
 
 import java.io.IOException;
-import java.security.SecureRandom;
-import java.util.HashMap;
-import java.util.Iterator;
-import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 /**
  * IDecodeService for MediaProvider, SystemUI and the system server, bound with the action
@@ -66,53 +59,20 @@ public final class DecodeService extends Service {
     // How long a caller waits, queue included. The VM's own work has its own budget (Decoder).
     private static final long USER_WAITING_MILLIS = 20000;
     private static final long BACKGROUND_MILLIS = 60000;
-    // Handles of decoded thumbnails: per caller, at most this many and this long. Their pixels count against the
-    // decoder's memory budget until released or expired.
-    private static final int MAX_HANDLES_PER_UID = 16;
-
     private DecoderProvider mProvider;
     private Decoder mDecoder;
-    private final SecureRandom mRandom = new SecureRandom();
-    private final Map<Long, Held> mHandles = new HashMap<>();
+    // Decoded thumbnails, regions and frames behind handles: per caller and owner user at most Handles.PER_CALLER,
+    // each for HANDLE_TIMEOUT_MILLIS. Their pixels stay charged until the last handle or cache entry holding them goes.
+    private Handles mHandles;
     // Expires handles when they are due, not only on the next call: a caller that died leaves nothing held.
     private final android.os.Handler mExpiry = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable mExpireTask = () -> {
-        synchronized (mHandles) {
-            expire();
-        }
-    };
-
-    private static final class Held {
-        final int uid;
-        final int owner; // the owner user of the image
-        final String budget; // the decoder budget lane its pixels are charged to
-        final byte[] pixels;
-        final int width, height, stripeRows;
-        final long expires;
-        // Ultra HDR: the gain map, if any, read through readGainmapStripe.
-        byte[] gain;
-        int gainWidth, gainHeight, gainStripeRows;
-
-        Held(int uid, int owner, byte[] pixels, int width, int height, int stripeRows, long expires) {
-            this.uid = uid;
-            this.owner = owner;
-            this.budget = handleBudget(uid, owner);
-            this.pixels = pixels;
-            this.width = width;
-            this.height = height;
-            this.stripeRows = stripeRows;
-            this.expires = expires;
-        }
-
-        long bytes() {
-            return pixels.length + (gain != null ? gain.length : 0);
-        }
-    }
+    private final Runnable mExpireTask = () -> mHandles.expire();
 
     @Override
     public void onCreate() {
         mProvider = (DecoderProvider) getApplication();
         mDecoder = mProvider.decoder();
+        mHandles = new Handles(mDecoder, SystemClock::uptimeMillis, IDecodeService.HANDLE_TIMEOUT_MILLIS);
         mAppImages = new AppImagesClient(this);
     }
 
@@ -270,18 +230,15 @@ public final class DecodeService extends Service {
         return parent != null && parent.getIdentifier() != user ? parent.getIdentifier() : -1;
     }
 
-    // The decoder budget lane of decoded thumbnails held for a caller, per owner user.
-    private static String handleBudget(int uid, int owner) {
-        return "uid:" + uid + "/user:" + owner;
-    }
-
     // Reads of caller files run here, so a read that never returns (a stalled FUSE file) costs a reader thread, not a
-    // binder thread. Such reads are counted per lane until they end, and capped (Decoder.admit).
+    // binder thread. Reader slots per lane, per binder caller and in all, stuck reads and the hand-over of what a read
+    // made: Reads.
     private static final ExecutorService READERS = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "decoder-read");
         t.setDaemon(true);
         return t;
     });
+    private static final Reads READS = new Reads(READERS);
 
     private Decoder.Request run(DecodeRequest request, int owner, int op, int a, int b) {
         return run(request, owner, op, a, b, 0, 0, 0);
@@ -301,38 +258,47 @@ public final class DecodeService extends Service {
             failed.status = GuestLink.INVALID;
             return failed;
         }
-        // Fairness before memory: a lane that is busy or has stuck reads is refused before anything is allocated.
-        if (!mDecoder.admit(lane)) {
-            closeQuietly(request);
-            return failed;
-        }
+        boolean shared = shared(request); // per-user content of one user at a time in the VM (Decoder)
+        // Fairness before memory: a busy lane is refused before anything is allocated. Its descriptor is closed by
+        // the binder method (closeQuietly), like on every way out before the read takes it.
+        if (!mDecoder.admit(lane)) return failed;
         try {
             FdChannel.Input in = read(request, op, lane);
-            if (in == null) return failed; // the read did not end in time: unavailable
+            if (in == null) return failed; // no reader slot, or the read did not end in time: unavailable
             if (in.status != FdChannel.Input.OK) {
-                // Only a file too large is a verdict. No memory now is "try again shortly", a slow or failed read or
-                // a turn to wait for is "try again later".
-                failed.status = in.status == FdChannel.Input.TOO_LARGE ? GuestLink.INVALID
+                // Only a file too large or not at its start is a verdict. No memory now is "try again shortly", a
+                // slow or failed read or a turn to wait for is "try again later".
+                failed.status = in.status == FdChannel.Input.TOO_LARGE || in.status == FdChannel.Input.OFFSET
+                        ? GuestLink.INVALID
                         : in.status == FdChannel.Input.NO_MEMORY ? Decoder.NO_ROOM : Decoder.UNAVAILABLE;
                 return failed;
             }
-            Decoder.Request r = new Decoder.Request(op, a, b, in.data, in.len, in.reserved, lane, waiting, deadline);
+            Decoder.Request r = null;
+            try {
+                r = new Decoder.Request(op, a, b, in.data, in.len, in.reserved, lane, waiting, deadline);
+            } finally {
+                if (r == null) dropInput(in, lane);
+            }
+            // The request owns the bytes now, and drops them when the VM's reply begins (Decoder.run).
             r.user = owner; // answers are cached per owner user
-            r.shared = shared(request); // per-user content of one user at a time in the VM (Decoder)
+            r.shared = shared;
             r.source = in.source;
             r.digest = in.digest;
             r.c = c;
             r.d = d;
             r.e = e;
-            in = null; // the request owns the bytes now, and drops them when the VM's reply begins
             return mDecoder.run(r);
         } finally {
             mDecoder.leave(lane);
         }
     }
 
-    // Reads the caller's file on a reader thread, waiting at most READ_MILLIS. Null when it did not end in time: the
-    // thread stays stuck in the read, counted against the lane until it ends, and gives back its memory then.
+    /**
+     * Reads the caller's file on a reader thread (Reads), waiting at most READ_MILLIS for the read. Null when the
+     * lane or the binder caller had no reader slot (refused at once, no wait) or the read did not end in time: then the
+     * reader gives back what it made once it ends. Call on the binder thread: the caller's uid counts its reads.
+     * The descriptor is taken from the request here: from now on only the reader closes it.
+     */
     private FdChannel.Input read(DecodeRequest request, int op, String lane) {
         // A probe reads the head. A thumbnail of a large local JPEG or PNG streams.
         boolean head = op == GuestLink.OP_PROBE;
@@ -340,9 +306,7 @@ public final class DecodeService extends Service {
         boolean stream = op == GuestLink.OP_THUMBNAIL || op == GuestLink.OP_REGION;
         long deadline = SystemClock.uptimeMillis() + READ_MILLIS;
         FdChannel channel = new FdChannel(request.file);
-        Object lock = new Object();
-        boolean[] abandoned = {false};
-        Future<FdChannel.Input> f = READERS.submit(() -> {
+        Reads.Read<FdChannel.Input> read = () -> {
             // A large regular file (not on FUSE) streams to the VM, anything else is read into memory here.
             FdChannel.Input in = stream ? channel.streamInput(IDecodeService.MAX_BUFFERED_BYTES,
                     IDecodeService.MAX_INPUT_BYTES, deadline, mDecoder, lane) : null;
@@ -356,60 +320,45 @@ public final class DecodeService extends Service {
                 mDecoder.release(lane, in.reserved);
                 in = channel.readInput(IDecodeService.MAX_BUFFERED_BYTES, true, deadline, mDecoder, lane);
             }
-            synchronized (lock) {
-                if (abandoned[0]) {
-                    // Too late: nobody takes this input any more.
-                    if (in.status == FdChannel.Input.OK) mDecoder.release(lane, in.reserved);
-                    if (in.source != null) {
-                        try {
-                            in.source.close();
-                        } catch (IOException ignored) {
-                            // closed already
-                        }
-                    }
-                    mDecoder.stuck(lane, -1);
-                    in = null;
-                }
-            }
+            return in;
+        };
+        Reads.Drop<FdChannel.Input> drop = in -> dropInput(in, lane);
+        Runnable close = () -> {
             try {
                 channel.close();
             } catch (IOException ignored) {
                 // closed already
             }
-            return in;
-        });
-        try {
-            return f.get(READ_MILLIS + 1000, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            synchronized (lock) {
-                if (!f.isDone()) {
-                    abandoned[0] = true;
-                    mDecoder.stuck(lane, 1);
-                }
-            }
-            if (!abandoned[0]) {
-                try {
-                    return f.get();
-                } catch (Exception again) {
-                    return null;
-                }
-            }
+        };
+        int caller = Binder.getCallingUid();
+        // Everything is set up: from here Reads owns the descriptor and closes it exactly once, its reader or itself
+        // when no reader starts. Until here the binder method's way out (closeQuietly) closes it.
+        request.file = null;
+        return READS.run(caller, lane, read, drop, close, READ_MILLIS + 1000);
+    }
+
+    // An input nobody takes: its budget goes back and a streamed file's descriptor is closed.
+    private void dropInput(FdChannel.Input in, String lane) {
+        if (in.status == FdChannel.Input.OK) mDecoder.release(lane, in.reserved);
+        if (in.source != null) {
             try {
-                channel.close(); // may not wake a FUSE read, but frees what it can
+                in.source.close();
             } catch (IOException ignored) {
                 // closed already
             }
-            return null;
-        } catch (Exception e) {
-            return null;
         }
     }
 
+    // The request's descriptor, when no reader took it: every binder method ends with this, so every way out (a bad
+    // box, a refused caller, a busy lane, an exception) closes it at once.
     private static void closeQuietly(DecodeRequest request) {
+        if (request == null || request.file == null) return;
         try {
             request.file.close();
         } catch (IOException ignored) {
             // closed already
+        } finally {
+            request.file = null;
         }
     }
 
@@ -426,73 +375,95 @@ public final class DecodeService extends Service {
     // Every binder method: a refused caller gets its SecurityException, anything else that goes wrong answers
     // "unavailable" instead of reaching the caller as an exception.
     private final IDecodeService.Stub mBinder = new IDecodeService.Stub() {
+        // Each decode method closes the request's descriptor on its way out unless a reader took it (read), so a bad
+        // box, a refused caller (SecurityException) or a busy lane never leaves it to the runtime.
         @Override
         public ImageInfo probe(DecodeRequest request) {
-            checkCaller();
-            final int owner = ownerUser(request);
-            ImageInfo info = new ImageInfo();
             try {
-                Decoder.Request r = DecodeService.this.run(request, owner, GuestLink.OP_PROBE, 0, 0);
-                info.status = status(r.status);
-                if (info.status == IDecodeService.STATUS_OK) {
-                    info.format = r.answer.format;
-                    info.width = r.answer.width;
-                    info.height = r.answer.height;
-                    info.animated = r.answer.extra == 1;
-                }
-                // The callers' own checks, once more before anything leaves.
-                if (DecodeChecks.check(info) != null) {
+                checkCaller();
+                final int owner = ownerUser(request);
+                ImageInfo info = new ImageInfo();
+                try {
+                    Decoder.Request r = DecodeService.this.run(request, owner, GuestLink.OP_PROBE, 0, 0);
+                    r.releaseCharge();
+                    info.status = status(r.status);
+                    if (info.status == IDecodeService.STATUS_OK) {
+                        info.format = r.answer.format;
+                        info.width = r.answer.width;
+                        info.height = r.answer.height;
+                        info.animated = r.answer.extra == 1;
+                        info.colorSpace = r.answer.colorSpace;
+                        info.bitDepth = r.answer.bitDepth;
+                        info.hasAlpha = r.answer.hasAlpha;
+                    }
+                    // The callers' own checks, once more before anything leaves.
+                    if (DecodeChecks.check(info) != null) {
+                        info = new ImageInfo();
+                        info.status = IDecodeService.STATUS_INVALID;
+                    }
+                } catch (Throwable t) {
+                    Log.e(TAG, "probe", t);
                     info = new ImageInfo();
-                    info.status = IDecodeService.STATUS_INVALID;
+                    info.status = IDecodeService.STATUS_UNAVAILABLE;
                 }
-            } catch (Throwable t) {
-                Log.e(TAG, "probe", t);
-                info = new ImageInfo();
-                info.status = IDecodeService.STATUS_UNAVAILABLE;
+                return info;
+            } finally {
+                closeQuietly(request);
             }
-            return info;
         }
 
         @Override
         public Thumbnail decodeThumbnail(DecodeRequest request, int maxWidth, int maxHeight) {
-            checkCaller();
-            final int owner = ownerUser(request);
             try {
-                return thumbnail(request, maxWidth, maxHeight, Binder.getCallingUid(), owner);
-            } catch (Throwable t) {
-                Log.e(TAG, "decodeThumbnail", t);
-                Thumbnail th = new Thumbnail();
-                th.status = IDecodeService.STATUS_UNAVAILABLE;
-                return th;
+                checkCaller();
+                final int owner = ownerUser(request);
+                try {
+                    return thumbnail(request, maxWidth, maxHeight, Binder.getCallingUid(), owner);
+                } catch (Throwable t) {
+                    Log.e(TAG, "decodeThumbnail", t);
+                    Thumbnail th = new Thumbnail();
+                    th.status = IDecodeService.STATUS_UNAVAILABLE;
+                    return th;
+                }
+            } finally {
+                closeQuietly(request);
             }
         }
 
         @Override
         public Thumbnail decodeRegion(DecodeRequest request, int left, int top, int width, int height,
                 int sampleSize) {
-            checkCaller();
-            final int owner = ownerUser(request);
             try {
-                return region(request, left, top, width, height, sampleSize, Binder.getCallingUid(), owner);
-            } catch (Throwable t) {
-                Log.e(TAG, "decodeRegion", t);
-                Thumbnail th = new Thumbnail();
-                th.status = IDecodeService.STATUS_UNAVAILABLE;
-                return th;
+                checkCaller();
+                final int owner = ownerUser(request);
+                try {
+                    return region(request, left, top, width, height, sampleSize, Binder.getCallingUid(), owner);
+                } catch (Throwable t) {
+                    Log.e(TAG, "decodeRegion", t);
+                    Thumbnail th = new Thumbnail();
+                    th.status = IDecodeService.STATUS_UNAVAILABLE;
+                    return th;
+                }
+            } finally {
+                closeQuietly(request);
             }
         }
 
         @Override
         public Frames decodeFrames(DecodeRequest request, int maxWidth, int maxHeight) {
-            checkCaller();
-            final int owner = ownerUser(request);
             try {
-                return frames(request, maxWidth, maxHeight, Binder.getCallingUid(), owner);
-            } catch (Throwable t) {
-                Log.e(TAG, "decodeFrames", t);
-                Frames f = new Frames();
-                f.status = IDecodeService.STATUS_UNAVAILABLE;
-                return f;
+                checkCaller();
+                final int owner = ownerUser(request);
+                try {
+                    return frames(request, maxWidth, maxHeight, Binder.getCallingUid(), owner);
+                } catch (Throwable t) {
+                    Log.e(TAG, "decodeFrames", t);
+                    Frames f = new Frames();
+                    f.status = IDecodeService.STATUS_UNAVAILABLE;
+                    return f;
+                }
+            } finally {
+                closeQuietly(request);
             }
         }
 
@@ -500,19 +471,8 @@ public final class DecodeService extends Service {
         public byte[] readStripe(long handle, int index) {
             checkCaller();
             try {
-                Held h;
-                synchronized (mHandles) {
-                    expire();
-                    h = mHandles.get(handle);
-                }
-                if (h == null || h.uid != Binder.getCallingUid()) return new byte[0];
-                long first = (long) index * h.stripeRows;
-                if (index < 0 || first >= h.height) return new byte[0];
-                int rows = (int) Math.min(h.stripeRows, h.height - first);
-                int stride = h.width * 4;
-                byte[] out = new byte[rows * stride];
-                System.arraycopy(h.pixels, (int) (first * stride), out, 0, out.length);
-                return out;
+                byte[] out = mHandles.stripe(handle, Binder.getCallingUid(), index, false);
+                return out != null ? out : new byte[0];
             } catch (Throwable t) {
                 Log.e(TAG, "readStripe", t);
                 return new byte[0];
@@ -523,19 +483,8 @@ public final class DecodeService extends Service {
         public byte[] readGainmapStripe(long handle, int index) {
             checkCaller();
             try {
-                Held h;
-                synchronized (mHandles) {
-                    expire();
-                    h = mHandles.get(handle);
-                }
-                if (h == null || h.uid != Binder.getCallingUid() || h.gain == null) return new byte[0];
-                long first = (long) index * h.gainStripeRows;
-                if (index < 0 || first >= h.gainHeight) return new byte[0];
-                int rows = (int) Math.min(h.gainStripeRows, h.gainHeight - first);
-                int stride = h.gainWidth * 4;
-                byte[] out = new byte[rows * stride];
-                System.arraycopy(h.gain, (int) (first * stride), out, 0, out.length);
-                return out;
+                byte[] out = mHandles.stripe(handle, Binder.getCallingUid(), index, true);
+                return out != null ? out : new byte[0];
             } catch (Throwable t) {
                 Log.e(TAG, "readGainmapStripe", t);
                 return new byte[0];
@@ -545,11 +494,7 @@ public final class DecodeService extends Service {
         @Override
         public void release(long handle) {
             checkCaller();
-            synchronized (mHandles) {
-                Held h = mHandles.get(handle);
-                if (h != null && h.uid == Binder.getCallingUid()) drop(handle, h);
-                expire();
-            }
+            mHandles.release(handle, Binder.getCallingUid());
         }
 
         @Override
@@ -578,7 +523,7 @@ public final class DecodeService extends Service {
             } catch (RuntimeException e) {
                 Log.w(TAG, "prepare: " + e.getMessage());
             } finally {
-                if (request != null && request.file != null) closeQuietly(request); // a hint carries no file
+                closeQuietly(request); // a hint carries no file
             }
         }
     };
@@ -586,56 +531,50 @@ public final class DecodeService extends Service {
     private Thumbnail thumbnail(DecodeRequest request, int maxWidth, int maxHeight, int uid, int owner) {
         Thumbnail t = new Thumbnail();
         if (maxWidth < 1 || maxHeight < 1 || maxWidth > GuestLink.MAX_DIMENSION
-                || maxHeight > GuestLink.MAX_DIMENSION) {
+                || maxHeight > GuestLink.MAX_DIMENSION || request == null
+                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0) {
             t.status = IDecodeService.STATUS_INVALID;
             return t;
         }
-        return held(run(request, owner, GuestLink.OP_THUMBNAIL, maxWidth, maxHeight), maxWidth, maxHeight, uid,
+        return held(run(request, owner, GuestLink.OP_THUMBNAIL, maxWidth, maxHeight, request.pixelFormat, 0, 0), maxWidth, maxHeight, uid,
                 owner);
     }
 
     // A region of the stored image at full detail (GuestLink.OP_REGION), held and read in stripes like a thumbnail.
     private Thumbnail region(DecodeRequest request, int left, int top, int width, int height, int sample, int uid,
             int owner) {
-        if (!GuestLink.regionArgsOk(left, top, width, height, sample)) {
-            closeQuietly(request);
+        if (!GuestLink.regionArgsOk(left, top, width, height, sample) || request == null
+                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0) {
             Thumbnail t = new Thumbnail();
             t.status = IDecodeService.STATUS_INVALID;
             return t;
         }
-        return held(run(request, owner, GuestLink.OP_REGION, left, top, width, height, sample),
+        return held(run(request, owner, GuestLink.OP_REGION, left, top, width, height, sample | (request.pixelFormat << 16)),
                 GuestLink.regionOut(width, sample), GuestLink.regionOut(height, sample), uid, owner);
     }
 
-    // The answer of a thumbnail or region request behind a handle, checked against its box. A caller holds at most
-    // MAX_HANDLES_PER_UID handles per owner user, charged to a budget of its own per owner user, so one user's images
-    // never take another user's places in a caller that asks for every user.
+    // The answer of a thumbnail or region request behind a handle, checked against its box. The request keeps its
+    // reference to its pixels' budget until the handle is in the table (Handles.add takes it then), and gives back
+    // whatever no handle took on every way out, a fault included.
     private Thumbnail held(Decoder.Request r, int maxWidth, int maxHeight, int uid, int owner) {
-        Thumbnail t = new Thumbnail();
-        t.status = status(r.status);
-        if (t.status != IDecodeService.STATUS_OK) return t;
-        GuestLink.Answer a = r.answer;
-        synchronized (mHandles) {
-            expire();
-            int held = 0;
-            for (Held h : mHandles.values()) if (h.uid == uid && h.owner == owner) held++;
-            long bytes = a.pixels.length + (a.gainPixels != null ? a.gainPixels.length : 0);
-            if (!keep(held, uid, owner, bytes)) {
-                t.status = IDecodeService.STATUS_NO_ROOM;
-                return t;
-            }
+        try {
+            Thumbnail t = new Thumbnail();
+            t.status = status(r.status);
+            if (t.status != IDecodeService.STATUS_OK) return t;
+            GuestLink.Answer a = r.answer;
             t.width = a.width;
             t.height = a.height;
             t.rotation = a.extra;
             t.mirrored = a.mirrored;
             t.colorSpace = a.colorSpace;
-            t.stripeRows = Math.min(a.height, Math.max(1, IDecodeService.MAX_STRIPE_BYTES / (a.width * 4)));
-            long handle;
-            do {
-                handle = mRandom.nextLong();
-            } while (handle == 0 || mHandles.containsKey(handle));
-            Held kept = new Held(uid, owner, a.pixels, a.width, a.height, t.stripeRows,
-                    SystemClock.uptimeMillis() + IDecodeService.HANDLE_TIMEOUT_MILLIS);
+            t.pixelFormat = a.pixelFormat;
+            final int bytes = DecodeChecks.bytesPerPixel(a.pixelFormat);
+            if (bytes == 0 || a.width > IDecodeService.MAX_STRIPE_BYTES / bytes) {
+                t.status = IDecodeService.STATUS_INVALID;
+                return t;
+            }
+            t.stripeRows = Math.min(a.height, IDecodeService.MAX_STRIPE_BYTES / (a.width * bytes));
+            Handles.Held kept = new Handles.Held(uid, owner, a.pixels, a.width, a.height, t.stripeRows, bytes);
             t.gainmapParams = new float[0];
             if (a.gainPixels != null) {
                 kept.gain = a.gainPixels;
@@ -645,21 +584,26 @@ public final class DecodeService extends Service {
                         Math.max(1, IDecodeService.MAX_STRIPE_BYTES / (a.gainWidth * 4)));
                 t.gainmapParams = a.gainParams.clone();
             }
-            mHandles.put(handle, kept);
-            mExpiry.postDelayed(mExpireTask, IDecodeService.HANDLE_TIMEOUT_MILLIS + 100);
-            t.handle = handle;
-            if (DecodeChecks.check(t, maxWidth, maxHeight) != null) {
-                drop(handle, mHandles.get(handle));
-                Thumbnail bad = new Thumbnail();
-                bad.status = IDecodeService.STATUS_INVALID;
-                return bad;
+            Thumbnail refused = new Thumbnail();
+            t.handle = mHandles.add(kept, r);
+            if (t.handle == 0) {
+                refused.status = IDecodeService.STATUS_NO_ROOM;
+                return refused;
             }
+            mExpiry.postDelayed(mExpireTask, IDecodeService.HANDLE_TIMEOUT_MILLIS + 100);
+            if (DecodeChecks.check(t, maxWidth, maxHeight) != null) {
+                mHandles.release(t.handle, uid);
+                refused.status = IDecodeService.STATUS_INVALID;
+                return refused;
+            }
+            return t;
+        } finally {
+            r.releaseCharge();
         }
-        return t;
     }
 
     // An animation's frames, held as one tall image (frame after frame) behind a handle, read in stripes like a
-    // thumbnail.
+    // thumbnail. The request's charge goes as in held.
     private Frames frames(DecodeRequest request, int maxWidth, int maxHeight, int uid, int owner) {
         Frames f = new Frames();
         if (maxWidth < 1 || maxHeight < 1 || maxWidth > GuestLink.MAX_DIMENSION
@@ -668,17 +612,10 @@ public final class DecodeService extends Service {
             return f;
         }
         Decoder.Request r = run(request, owner, GuestLink.OP_FRAMES, maxWidth, maxHeight);
-        f.status = status(r.status);
-        if (f.status != IDecodeService.STATUS_OK) return f;
-        GuestLink.Answer a = r.answer;
-        synchronized (mHandles) {
-            expire();
-            int held = 0;
-            for (Held h : mHandles.values()) if (h.uid == uid && h.owner == owner) held++;
-            if (!keep(held, uid, owner, a.pixels.length)) {
-                f.status = IDecodeService.STATUS_NO_ROOM;
-                return f;
-            }
+        try {
+            f.status = status(r.status);
+            if (f.status != IDecodeService.STATUS_OK) return f;
+            GuestLink.Answer a = r.answer;
             f.width = a.width;
             f.height = a.height;
             f.frameCount = a.extra;
@@ -686,51 +623,22 @@ public final class DecodeService extends Service {
             f.durations = a.durations.clone();
             f.colorSpace = a.colorSpace;
             f.stripeRows = Math.min(a.height * a.extra, Math.max(1, IDecodeService.MAX_STRIPE_BYTES / (a.width * 4)));
-            long handle;
-            do {
-                handle = mRandom.nextLong();
-            } while (handle == 0 || mHandles.containsKey(handle));
-            mHandles.put(handle, new Held(uid, owner, a.pixels, a.width, a.height * a.extra, f.stripeRows,
-                    SystemClock.uptimeMillis() + IDecodeService.HANDLE_TIMEOUT_MILLIS));
+            Handles.Held kept = new Handles.Held(uid, owner, a.pixels, a.width, a.height * a.extra, f.stripeRows);
+            Frames refused = new Frames();
+            f.handle = mHandles.add(kept, r);
+            if (f.handle == 0) {
+                refused.status = IDecodeService.STATUS_NO_ROOM;
+                return refused;
+            }
             mExpiry.postDelayed(mExpireTask, IDecodeService.HANDLE_TIMEOUT_MILLIS + 100);
-            f.handle = handle;
             if (DecodeChecks.check(f, maxWidth, maxHeight) != null) {
-                drop(handle, mHandles.get(handle));
-                Frames bad = new Frames();
-                bad.status = IDecodeService.STATUS_INVALID;
-                return bad;
+                mHandles.release(f.handle, uid);
+                refused.status = IDecodeService.STATUS_INVALID;
+                return refused;
             }
-        }
-        return f;
-    }
-
-    // Whether a caller that holds this many handles may keep one more of this many bytes. A refusal is NO_ROOM: the
-    // caller's handles are released or expire soon. With mHandles held.
-    private boolean keep(int held, int uid, int owner, long bytes) {
-        String lane = handleBudget(uid, owner);
-        if (held >= MAX_HANDLES_PER_UID) {
-            mDecoder.refused(Decoder.FOR_HANDLE, lane, bytes, "the caller holds " + held + " decoded images");
-            return false;
-        }
-        return mDecoder.reserve(lane, bytes, Decoder.FOR_HANDLE);
-    }
-
-    // With mHandles held.
-    private void drop(long handle, Held h) {
-        mHandles.remove(handle);
-        mDecoder.release(h.budget, h.bytes());
-    }
-
-    // With mHandles held.
-    private void expire() {
-        long now = SystemClock.uptimeMillis();
-        Iterator<Map.Entry<Long, Held>> it = mHandles.entrySet().iterator();
-        while (it.hasNext()) {
-            Held h = it.next().getValue();
-            if (h.expires <= now) {
-                it.remove();
-                mDecoder.release(h.budget, h.bytes());
-            }
+            return f;
+        } finally {
+            r.releaseCharge();
         }
     }
 

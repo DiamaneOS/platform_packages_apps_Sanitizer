@@ -61,9 +61,15 @@ interface IDecodeService {
     const int FORMAT_ICO = 9;
     const int FORMAT_WBMP = 10;
 
-    /** Thumbnail.colorSpace: android.graphics.ColorSpace.Named.SRGB and DISPLAY_P3. */
+    /** Checked colour tags for ImageInfo, Thumbnail and Frames. */
     const int COLOR_SPACE_SRGB = 0;
     const int COLOR_SPACE_DISPLAY_P3 = 1;
+    const int COLOR_SPACE_ADOBE_RGB = 2;
+    const int COLOR_SPACE_PRO_PHOTO_RGB = 3;
+    const int COLOR_SPACE_BT2020 = 4;
+    const int COLOR_SPACE_BT2020_HLG = 5;
+    const int COLOR_SPACE_BT2020_PQ = 6;
+    const int COLOR_SPACE_LINEAR_SRGB = 7;
 
     /**
      * Thumbnails: a longer input is refused (STATUS_INVALID). A regular file the service can read without
@@ -77,6 +83,10 @@ interface IDecodeService {
     const int MAX_PROBE_BYTES = 1048576;
     const int MAX_DIMENSION = 65535;
     const int MAX_PIXELS = 8388608;
+    /** Explicit raw pixel storage, with an unchanged 32 MiB base-pixel budget. */
+    const int PIXEL_FORMAT_RGBA_8888 = 0;
+    const int PIXEL_FORMAT_RGBA_F16 = 1;
+    const int MAX_HIGH_PRECISION_PIXELS = 4194304;
     const int MAX_STRIPE_BYTES = 262144;
     const int HANDLE_TIMEOUT_MILLIS = 30000;
 

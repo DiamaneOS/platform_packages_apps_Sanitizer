@@ -52,6 +52,8 @@ enum Status : int32_t {
     kInternal = 4,     // the worker died (seccomp's kill, a crash, the CPU limit) or the broker failed (no pipe, no fork)
     kBusy = 5,         // the worker was stopped for a reason outside the file: the VM ran out of memory, or the worker
                        // got too little CPU before the wall deadline. Never a verdict on the file: try again later.
+    kIncomplete = 7,
+    kMalformed = 8,
     kBigLane = 6,      // small lane only: the file is too large for it (input, declared pixels or memory). Never a
                        // verdict: send it again on the big lane.
 };
@@ -102,9 +104,9 @@ struct Request {
     uint32_t arg0;  // thumbnail: max width, hook: hook number, region: left
     uint32_t arg1;  // thumbnail: max height, region: top
     uint32_t inputLen;
-    uint32_t arg2;  // region: width
+    uint32_t arg2;  // thumbnail: pixel format, region: width
     uint32_t arg3;  // region: height
-    uint32_t arg4;  // region: sample size
+    uint32_t arg4;  // region: low16 bits sample size, upper bits pixel format
 };
 static_assert(sizeof(Request) == 32);
 
@@ -130,6 +132,36 @@ constexpr bool region_args_ok(uint32_t left, uint32_t top, uint32_t width, uint3
            static_cast<uint64_t>(region_out(width, sample)) * region_out(height, sample) <= kMaxPixels;
 }
 
+constexpr uint32_t kWidePixels = 0x100;
+constexpr uint32_t kRegionSampleMask = 0xffff;
+constexpr uint32_t kProbeDepthShift = 8;
+constexpr uint32_t kProbeAlpha = 1u << 16;
+constexpr uint32_t kProbeMetadata = 1u << 17;
+
+constexpr uint32_t request_pixel_format(const Request& request) {
+    return request.op == kOpThumbnail ? request.arg2
+           : request.op == kOpRegion ? request.arg4 >> 16 : 0;
+}
+
+constexpr uint32_t request_sample(const Request& request) {
+    return request.arg4 & kRegionSampleMask;
+}
+
+constexpr bool pixel_request_ok(const Request& request) {
+    return request_pixel_format(request) <= 1 &&
+           (request.op != kOpThumbnail || (request.arg3 == 0 && request.arg4 == 0));
+}
+
+constexpr bool bit_depth_ok(uint32_t depth) {
+    return depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 10 || depth == 12 || depth == 16;
+}
+
+constexpr bool probe_metadata_ok(uint32_t extra) {
+    return extra <= 1 ||
+           ((extra & ~(1u | (31u << kProbeDepthShift) | kProbeAlpha | kProbeMetadata)) == 0 &&
+            (extra & kProbeMetadata) != 0 && bit_depth_ok((extra >> kProbeDepthShift) & 31));
+}
+
 struct Reply {
     uint32_t magic;
     int32_t status;
@@ -138,16 +170,26 @@ struct Reply {
     uint32_t height;
     uint32_t extra;  // probe: 1 when animated, thumbnail: rotation in degrees, plus kMirrored
     uint32_t payloadLen;
-    uint32_t colorSpace;  // thumbnail: the pixels' ColorSpace, 0 otherwise
+    uint32_t colorSpace;  // successful image replies: named colour tag and kWidePixels, 0 otherwise
 };
 static_assert(sizeof(Reply) == 32);
 
-// The colour space of a thumbnail's pixels (IDecodeService.COLOR_SPACE_*): the file's, as Android's decode keeps it,
-// or the nearest of the two when the file uses another (vm/color.cpp).
+// Named source RGB profiles keep their encoded pixels. Other readable profiles are converted to one of the
+// bounded output spaces in color.cpp. Android receives only these tags, never compressed ICC bytes.
 enum ColorSpace : uint32_t {
     kColorSrgb = 0,
     kColorDisplayP3 = 1,
+    kColorAdobeRgb = 2,
+    kColorProPhotoRgb = 3,
+    kColorBt2020 = 4,
+    kColorBt2020Hlg = 5,
+    kColorBt2020Pq = 6,
+    kColorLinearSrgb = 7,
 };
+
+constexpr bool color_space_ok(uint32_t value) {
+    return value <= kColorLinearSrgb;
+}
 
 // Ultra HDR: a thumbnail of a JPEG with a gain map carries it after the base pixels: the gain block ("DSG1", width,
 // height, kGainParams floats as Android's Gainmap takes them: ratio min and max, gamma, epsilon SDR and HDR, three

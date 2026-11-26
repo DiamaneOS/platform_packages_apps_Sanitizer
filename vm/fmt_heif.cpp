@@ -43,6 +43,7 @@
 #include "ihevc_defs.h"
 #include "ihevcd_cxa.h"
 #include "image.h"
+#include "rgba16.h"
 #include "heif_sequence.h"
 #include "iv.h"
 #include "ivd.h"
@@ -804,7 +805,7 @@ uint8_t clamp8(int32_t v) {
     return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v);
 }
 
-// One decoded picture: planes of 8-bit samples, or of 16-bit ones (high bit depth AV1) shifted down to 8.
+// One decoded picture retains its native plane depth. The legacy sample path narrows to eight bits.
 struct Pic {
     const uint8_t* plane[3];
     ptrdiff_t stride[3];
@@ -823,9 +824,70 @@ inline int sample(const Pic& p, int plane, uint32_t x, uint32_t y) {
     return v > 255 ? 255 : static_cast<int>(v);
 }
 
+uint32_t wide_sample(const Pic& picture, int plane, uint32_t x, uint32_t y) {
+    const uint8_t* row = picture.plane[plane] + picture.stride[plane] * static_cast<ptrdiff_t>(y);
+    const uint32_t value = picture.shift == 0 ? row[x] : reinterpret_cast<const uint16_t*>(row)[x];
+    return std::min(value, (1u << (picture.shift + 8)) - 1);
+}
+
+uint16_t wide_component(int64_t value, uint64_t denominator) {
+    if (value <= 0) return 0;
+    if (static_cast<uint64_t>(value) >= denominator) return 65535;
+    return static_cast<uint16_t>((static_cast<uint64_t>(value) * 65535 + denominator / 2) / denominator);
+}
+
+void convert16(const Pic& picture, const Coeffs& coefficients, const Pic* alpha, bool alphaFull,
+               uint32_t x0, uint32_t count, uint32_t y, uint8_t* output) {
+    const int64_t neutral = 128ll << picture.shift;
+    const int64_t offset = static_cast<int64_t>(coefficients.yOff) << picture.shift;
+    const uint64_t maximum = (1u << (picture.shift + 8)) - 1;
+    const uint64_t denominator = (coefficients.yOff == 0 ? maximum : 255u << picture.shift) * 65536;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t x = x0 + i;
+        const int64_t yy = static_cast<int64_t>(wide_sample(picture, 0, x, y)) - offset;
+        int64_t red, green, blue;
+        if (coefficients.kind == 3 || picture.mono) {
+            red = green = blue = coefficients.cy * yy;
+        } else {
+            const int64_t u = static_cast<int64_t>(wide_sample(picture, 1, x >> picture.ssx, y >> picture.ssy)) - neutral;
+            const int64_t v = static_cast<int64_t>(wide_sample(picture, 2, x >> picture.ssx, y >> picture.ssy)) - neutral;
+            if (coefficients.kind == 0) {
+                const int64_t base = coefficients.cy * yy;
+                red = base + coefficients.crv * v;
+                green = base - coefficients.cgu * u - coefficients.cgv * v;
+                blue = base + coefficients.cbu * u;
+            } else if (coefficients.kind == 1) {
+                red = coefficients.cy * (v + neutral - offset);
+                green = coefficients.cy * yy;
+                blue = coefficients.cy * (u + neutral - offset);
+            } else {
+                red = coefficients.cy * (yy - u + v);
+                green = coefficients.cy * (yy + u);
+                blue = coefficients.cy * (yy - u - v);
+            }
+        }
+        uint8_t* pixel = output + static_cast<size_t>(i) * 8;
+        store_wide16(pixel, wide_component(red, denominator));
+        store_wide16(pixel + 2, wide_component(green, denominator));
+        store_wide16(pixel + 4, wide_component(blue, denominator));
+        uint16_t opacity = 65535;
+        if (alpha != nullptr) {
+            const int64_t sample = wide_sample(*alpha, 0, x, y);
+            const uint64_t alphaMaximum = (1u << (alpha->shift + 8)) - 1;
+            opacity = alphaFull ? wide_component(sample, alphaMaximum)
+                    : wide_component(sample - (16ll << alpha->shift), 219u << alpha->shift);
+        }
+        store_wide16(pixel + 6, opacity);
+    }
+}
+
 // Pixels [x0, x0 + n) of row y into out (RGBA), alpha from a when given.
 void convert(const Pic& p, const Coeffs& c, const Pic* a, bool alphaFull, uint32_t x0, uint32_t n, uint32_t y,
              uint8_t* out) {
+    if (gWidePixels) {
+        convert16(p, c, a, alphaFull, x0, n, y, out);
+        return;
+    }
     for (uint32_t i = 0; i < n; i++) {
         uint32_t x = x0 + i;
         int32_t Y = sample(p, 0, x, y) - c.yOff;
@@ -1657,14 +1719,72 @@ bool make_plan(File* f, Plan* plan, bool headerOnly) {
     return true;
 }
 
+uint32_t item_depth(File* file, Item* item) {
+    if (item == nullptr) return 8;
+    if (item->type == fourcc("grid")) {
+        for (uint32_t i = 0; i < file->nRefs; i++) {
+            const Ref& reference = file->refs[i];
+            if (reference.type != fourcc("dimg") || reference.from != item->id) continue;
+            Item* tile = find_item(file, reference.to);
+            if (tile != nullptr && (tile->type == kAv1 || tile->type == kHevc)) item = tile;
+            break;
+        }
+    }
+    const Prop* pixels = item_prop(file, item, fourcc("pixi"));
+    if (pixels != nullptr && pixels->body.n >= 6) {
+        const uint32_t count = pixels->body.p[4];
+        if (count >= 1 && count <= 4 && pixels->body.n == 5 + count) {
+            uint32_t depth = 1;
+            for (uint32_t i = 0; i < count; i++) {
+                if (!bit_depth_ok(pixels->body.p[5 + i])) return 8;
+                depth = std::max(depth, static_cast<uint32_t>(pixels->body.p[5 + i]));
+            }
+            return depth;
+        }
+    }
+    const Prop* config = item_prop(file, item, fourcc("av1C"));
+    if (config != nullptr && config->body.n >= 4 && (config->body.p[0] & 0x80) != 0) {
+        const uint8_t flags = config->body.p[2];
+        return (flags & 0x40) == 0 ? 8 : (flags & 0x20) != 0 ? 12 : 10;
+    }
+    return 8;
+}
+
+void source_pixel_info(File* file) {
+    gOutcome.hasAlpha = false;
+    if (file->hasPrimary) {
+        Item* primary = find_item(file, file->primary);
+        gOutcome.bitDepth = item_depth(file, primary);
+        for (uint32_t i = 0; primary != nullptr && i < file->nRefs; i++) {
+            const Ref& reference = file->refs[i];
+            Item* alpha = reference.type == fourcc("auxl") && reference.to == primary->id
+                    ? find_item(file, reference.from) : nullptr;
+            if (alpha == nullptr || !aux_is_alpha(file, alpha)) continue;
+            gOutcome.hasAlpha = true;
+            gOutcome.bitDepth = std::max(gOutcome.bitDepth, item_depth(file, alpha));
+        }
+    } else {
+        const Track* color = color_track(file);
+        if (color == nullptr) return;
+        if (color->codec == kAv1 && color->config.n >= 4) {
+            const uint8_t flags = color->config.p[2];
+            gOutcome.bitDepth = (flags & 0x40) == 0 ? 8 : (flags & 0x20) != 0 ? 12 : 10;
+        }
+        for (uint32_t i = 0; i < file->nTracks; i++) {
+            if (file->tracks[i].auxFor == color->id) gOutcome.hasAlpha = true;
+        }
+    }
+}
+
 bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* sink) {
+    const size_t bytes = gWidePixels ? 8 : 4;
     Layer& c = plan->color;
     Layer& a = plan->alpha;
     // Memory, checked before any decoder exists: the pictures of one row of tiles and one more the decoder works in,
     // the row and the scaler. What the decoders take beyond that is bounded by the arena itself.
     uint64_t px = static_cast<uint64_t>(c.tileW) * c.tileH;
     uint64_t perTile = px * 3 / 2;
-    uint64_t need = perTile * (c.cols + 1) * (plan->hasAlpha ? 2 : 1) + static_cast<uint64_t>(c.outW) * 4 * 6 + kSlack;
+    uint64_t need = perTile * (c.cols + 1) * (plan->hasAlpha ? 2 : 1) + static_cast<uint64_t>(c.outW) * bytes * 6 + kSlack;
     // The decoders' own state per coded image: libhevc keeps whole-picture tables of about kHevcBytesPerPixel, dav1d
     // its picture pool. Sized from the declared size, so the worker asks for this much of the arena before it starts
     // (a 12 MP single image is not a grid and needs far more than the default).
@@ -1679,10 +1799,22 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
         }
     } closer = {&dc, &da};
     if (!open_decoder(c, &dc, false) || (plan->hasAlpha && !open_decoder(a, &da, true))) return false;
-    uint8_t* row = static_cast<uint8_t*>(arena_alloc(static_cast<size_t>(c.outW) * 4));
-    Pic* pics = static_cast<Pic*>(arena_alloc(sizeof(Pic) * c.cols * 2));
+    // The row, the pictures and the scaler go back on every return, a refused file's too.
+    struct Buffers {
+        uint8_t* row;
+        Pic* pics;
+        Scaler scaler;
+        ~Buffers() {
+            scaler_free(&scaler);
+            arena_free(pics);
+            arena_free(row);
+        }
+    } held = {static_cast<uint8_t*>(arena_alloc(static_cast<size_t>(c.outW) * bytes)),
+              static_cast<Pic*>(arena_alloc(sizeof(Pic) * c.cols * 2)), {}};
+    uint8_t* row = held.row;
+    Pic* pics = held.pics;
+    Scaler& scaler = held.scaler;
     if (row == nullptr || pics == nullptr) return false;
-    Scaler scaler = {};
     const Crop& cr = plan->crop;
     // The colour space, as Android reads it: the ICC profile, else the nclx primaries.
     if (c.icc.p != nullptr) {
@@ -1718,22 +1850,21 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
                 if (x0 >= c.outW) break;
                 uint32_t n = std::min(c.tileW, c.outW - x0);
                 convert(pics[tx], k, plan->hasAlpha ? &pics[c.cols + tx] : nullptr, alphaFull, 0, n, y,
-                        row + static_cast<size_t>(x0) * 4);
+                        row + static_cast<size_t>(x0) * bytes);
             }
             if (plan->premultiplied) {
                 for (uint32_t x = 0; x < c.outW; x++) {
-                    uint8_t* px = row + static_cast<size_t>(x) * 4;
-                    for (int ch = 0; ch < 3; ch++) px[ch] = std::min(px[ch], px[3]);
+                    uint8_t* px = row + static_cast<size_t>(x) * bytes;
+                    for (int ch = 0; ch < 3; ch++) {
+                        if (gWidePixels) store_wide16(px + ch * 2, std::min(load_wide16(px + ch * 2), load_wide16(px + 6)));
+                        else px[ch] = std::min(px[ch], px[3]);
+                    }
                 }
             }
-            if (!scaler_push(&scaler, row + static_cast<size_t>(cr.x) * 4)) return false;
+            if (!scaler_push(&scaler, row + static_cast<size_t>(cr.x) * bytes)) return false;
         }
     }
-    bool done = scaler_done(&scaler);
-    scaler_free(&scaler);
-    arena_free(pics);
-    arena_free(row);
-    return done && sink_flush(sink);
+    return scaler_done(&scaler) && sink_flush(sink);
 }
 
 // Frees what parse_file and make_plan took (in a worker it all goes with the process, but the broker's warm-up and
@@ -1776,6 +1907,7 @@ bool decode_heif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
     // A cut-off file (a probe reads only the start) still names its size, never its pixels.
     if (f->cut && !headerOnly) return false;
     if (!make_plan(f, plan, headerOnly)) return false;
+    source_pixel_info(f);
     if (plan->color.icc.p != nullptr) {
         color_from_icc(plan->color.icc.p, static_cast<size_t>(std::min<uint64_t>(plan->color.icc.n, SIZE_MAX)));
     } else if (plan->color.nclx.known) {

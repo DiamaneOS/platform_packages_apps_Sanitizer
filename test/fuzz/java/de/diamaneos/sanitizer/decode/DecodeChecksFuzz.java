@@ -168,12 +168,15 @@ public final class DecodeChecksFuzz {
                 i.width = in.i32();
                 i.height = in.i32();
                 i.animated = (in.u8() & 1) != 0;
+                i.colorSpace = in.i32();
                 if (DecodeChecks.check(i) != null) return false;
                 check(status(i.status), "status " + i.status);
                 if (i.status == IDecodeService.STATUS_OK) {
                     check(format(i.format) && i.width >= 1 && i.height >= 1 && i.width <= 65535 && i.height <= 65535,
                             "probe size");
                     check(!i.animated || DecodeChecks.mayBeAnimated(i.format), "animated " + i.format);
+                    check(i.colorSpace >= IDecodeService.COLOR_SPACE_SRGB
+                            && i.colorSpace <= IDecodeService.COLOR_SPACE_LINEAR_SRGB, "probe colour space");
                 }
                 return true;
             }
@@ -203,7 +206,8 @@ public final class DecodeChecksFuzz {
                 check(t.stripeRows >= 1 && (long) t.stripeRows * t.width * 4 <= IDecodeService.MAX_STRIPE_BYTES,
                         "stripe rows");
                 check(t.handle != 0, "handle 0");
-                check(t.colorSpace == 0 || t.colorSpace == 1, "colour space");
+                check(t.colorSpace >= IDecodeService.COLOR_SPACE_SRGB
+                        && t.colorSpace <= IDecodeService.COLOR_SPACE_LINEAR_SRGB, "colour space");
                 stripes(in, t.width, t.height, t.stripeRows, 4L * IDecodeService.MAX_PIXELS, false, t, null);
                 if (t.gainmapWidth != 0 || t.gainmapHeight != 0) {
                     check(t.gainmapWidth >= 1 && t.gainmapHeight >= 1 && t.gainmapWidth <= t.width
@@ -242,7 +246,8 @@ public final class DecodeChecksFuzz {
                 check(f.loopCount >= 0 && f.loopCount <= 65535, "loop count");
                 check(f.durations != null && f.durations.length == f.frameCount, "durations");
                 for (int d : f.durations) check(d >= 0 && d <= IDecodeService.MAX_FRAME_MILLIS, "duration " + d);
-                check(f.colorSpace == 0 || f.colorSpace == 1, "colour space");
+                check(f.colorSpace >= IDecodeService.COLOR_SPACE_SRGB
+                        && f.colorSpace <= IDecodeService.COLOR_SPACE_LINEAR_SRGB, "colour space");
                 check(f.stripeRows >= 1 && (long) f.stripeRows * f.width * 4 <= IDecodeService.MAX_STRIPE_BYTES,
                         "stripe rows");
                 check(f.handle != 0, "handle 0");

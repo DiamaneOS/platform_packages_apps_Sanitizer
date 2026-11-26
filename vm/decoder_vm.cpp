@@ -68,12 +68,14 @@
 #include <cstdint>
 
 #include <jpeglib.h>
+#include <jerror.h>
 #include <png.h>
 extern "C" {
 #include <jmemsys.h>  // the memory back end's interface, which this program implements
 }
 
 #include "image.h"
+#include "rgba16.h"
 #include "meta.h"
 #include "proto.h"
 
@@ -286,6 +288,7 @@ uint32_t le32(const uint8_t* b) {
 
 uint32_t gRotation = 0;
 bool gFlip = false;
+bool gWidePixels = false;
 
 uint32_t gGainW = 0, gGainH = 0;
 bool gGainPass = false;
@@ -307,7 +310,7 @@ bool sink_header(Sink* s, uint32_t w, uint32_t h) {
     put_le32(hdr + 4, w);
     put_le32(hdr + 8, h);
     put_le32(hdr + 12, gRotation | (gFlip && !gRegion.on ? kMirrored : 0));
-    put_le32(hdr + 16, gColorSpace);
+    put_le32(hdr + 16, gColorSpace | (gWidePixels ? kWidePixels : 0));
     put_le32(hdr + 20, gGainW);
     put_le32(hdr + 24, gGainH);
     return sink_put(s, hdr, sizeof(hdr)) && sink_flush(s);
@@ -322,12 +325,13 @@ bool sink_header(Sink* s, uint32_t w, uint32_t h) {
 
 // The largest size within maxW x maxH and kMaxPixels with iw x ih's aspect ratio, never larger than the image.
 void fit_box(uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, uint32_t* ow, uint32_t* oh) {
+    const uint32_t limit = gWidePixels ? kMaxPixels / 2 : kMaxPixels;
     double s = std::min({1.0, static_cast<double>(maxW) / iw, static_cast<double>(maxH) / ih});
-    s = std::min(s, std::sqrt(static_cast<double>(kMaxPixels) / (static_cast<double>(iw) * ih)));
+    s = std::min(s, std::sqrt(static_cast<double>(limit) / (static_cast<double>(iw) * ih)));
     uint64_t w = static_cast<uint64_t>(iw * s + 0.5), h = static_cast<uint64_t>(ih * s + 0.5);
     w = std::clamp<uint64_t>(w, 1, std::min(iw, maxW));
     h = std::clamp<uint64_t>(h, 1, std::min(ih, maxH));
-    while (w * h > kMaxPixels) {
+    while (w * h > limit) {
         if (w > 1) w--;
         if (h > 1) h--;
     }
@@ -342,7 +346,7 @@ bool scaler_init(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, 
     size_t n = static_cast<size_t>(ow) * 4;
     s->hrow = static_cast<uint64_t*>(arena_alloc(n * sizeof(uint64_t)));
     s->acc = static_cast<uint64_t*>(arena_alloc(n * sizeof(uint64_t)));
-    s->out = static_cast<uint8_t*>(arena_alloc(n));
+    s->out = static_cast<uint8_t*>(arena_alloc(n * (gWidePixels ? 2 : 1)));
     if (s->hrow == nullptr || s->acc == nullptr || s->out == nullptr) return false;
     memset(s->acc, 0, n * sizeof(uint64_t));
     return true;
@@ -375,11 +379,16 @@ bool scaler_emit(Scaler* s) {
     uint64_t d = static_cast<uint64_t>(s->iw) * s->ih;
     size_t n = static_cast<size_t>(s->ow) * 4;
     for (size_t i = 0; i < n; i++) {
-        s->out[i] = static_cast<uint8_t>((s->acc[i] + d / 2) / d);
+        const uint64_t value = (s->acc[i] + d / 2) / d;
+        if (gWidePixels) {
+            store_wide16(s->out + i * 2, half_from_unorm16(static_cast<uint16_t>(value)));
+        } else {
+            s->out[i] = static_cast<uint8_t>(value);
+        }
         s->acc[i] = 0;
     }
     s->p++;
-    return sink_put(s->sink, s->out, n);
+    return sink_put(s->sink, s->out, n * (gWidePixels ? 2 : 1));
 }
 
 RegionAsk gRegion = {};
@@ -456,7 +465,7 @@ bool region_output(Scaler* s, uint32_t iw, uint32_t ih, Sink* sink) {
     }
     // Never more than the request allows (the broker checks it again) nor than the VM makes.
     if (ow > region_out(r.width, r.sample) || oh > region_out(r.height, r.sample) ||
-        static_cast<uint64_t>(ow) * oh > kMaxPixels) {
+        static_cast<uint64_t>(ow) * oh > (gWidePixels ? kMaxPixels / 2 : kMaxPixels)) {
         return false;
     }
     uint32_t sw = r.mode == kRegionArea ? r.w : ow, sh = r.mode == kRegionArea ? r.h : oh;
@@ -468,32 +477,56 @@ bool region_done() {
 }
 
 bool scaler_push(Scaler* s, uint8_t* row) {
+    const size_t bytes = gWidePixels ? 8 : 4;
     if (gRegion.on) {
         // Only the region's rows and columns go on. The rows start at colBase (a decoder that cropped them).
         uint32_t y = gRegion.next++;
         if (y < gRegion.y0 || y >= gRegion.y0 + gRegion.h) return true;
         if (gRegion.stepY > 1 && (y - gRegion.y0) % gRegion.stepY != 0) return true;
         if (gRegion.x0 < gRegion.colBase) return false;
-        row += static_cast<size_t>(gRegion.x0 - gRegion.colBase) * 4;
+        row += static_cast<size_t>(gRegion.x0 - gRegion.colBase) * bytes;
         if (gRegion.stepX > 1) {
             // Every stepX-th pixel, moved together at the row's start (each moves left, so none is overwritten
             // before it is read).
             for (uint32_t i = 1; i < s->iw; i++) {
-                memcpy(row + static_cast<size_t>(i) * 4, row + static_cast<size_t>(i) * gRegion.stepX * 4, 4);
+                memcpy(row + static_cast<size_t>(i) * bytes, row + static_cast<size_t>(i) * gRegion.stepX * bytes, bytes);
             }
         }
     }
     if (s->y >= s->ih) return false;
-    color_apply(row, s->iw, s->premultiplied);
+    if (gWidePixels) color_apply16(row, s->iw, s->premultiplied);
+    else color_apply(row, s->iw, s->premultiplied);
     if (gFlip && !gRegion.on) {
-        uint32_t* px = reinterpret_cast<uint32_t*>(row);
-        std::reverse(px, px + s->iw);
+        for (uint32_t x = 0; x < s->iw / 2; x++) {
+            for (size_t c = 0; c < bytes; c++) {
+                std::swap(row[static_cast<size_t>(x) * bytes + c],
+                          row[static_cast<size_t>(s->iw - x - 1) * bytes + c]);
+            }
+        }
     }
-    if (!s->premultiplied) premultiply(row, s->iw);
+    if (gWidePixels) {
+        for (uint32_t x = 0; x < s->iw; x++) {
+            uint8_t* pixel = row + static_cast<size_t>(x) * 8;
+            const uint16_t alpha = load_wide16(pixel + 6);
+            for (uint32_t c = 0; c < 3; c++) {
+                const uint16_t value = load_wide16(pixel + c * 2);
+                store_wide16(pixel + c * 2, s->premultiplied ? std::min(value, alpha)
+                        : premultiply_unorm16(value, alpha));
+            }
+        }
+    } else if (!s->premultiplied) {
+        premultiply(row, s->iw);
+    }
     if (s->hrow == nullptr) {  // same size
         s->y++;
         s->p++;
-        return sink_put(s->sink, row, static_cast<size_t>(s->iw) * 4);
+        if (gWidePixels) {
+            for (uint32_t x = 0; x < s->iw; x++) {
+                uint8_t* pixel = row + static_cast<size_t>(x) * 8;
+                store_half_pixel(pixel, pixel, true);
+            }
+        }
+        return sink_put(s->sink, row, static_cast<size_t>(s->iw) * bytes);
     }
     // Horizontal: each output column's weighted sum of the input pixels it covers.
     for (uint32_t o = 0; o < s->ow; o++) {
@@ -503,8 +536,8 @@ bool scaler_push(Scaler* s, uint8_t* row) {
         for (uint32_t x = x0; x <= x1; x++) {
             uint64_t xs = static_cast<uint64_t>(x) * s->ow;
             uint64_t w = std::min(hi, xs + s->ow) - std::max(lo, xs);
-            const uint8_t* px = row + static_cast<size_t>(x) * 4;
-            for (int c = 0; c < 4; c++) sum[c] += w * px[c];
+            const uint8_t* px = row + static_cast<size_t>(x) * bytes;
+            for (int c = 0; c < 4; c++) sum[c] += w * (gWidePixels ? load_wide16(px + c * 2) : px[c]);
         }
         for (int c = 0; c < 4; c++) s->hrow[static_cast<size_t>(o) * 4 + c] = sum[c];
     }
@@ -686,7 +719,19 @@ void png_arena_free(png_structp, png_voidp p) {
     arena_free(p);
 }
 
-void png_fail(png_structp png, png_const_charp) {
+void png_fail(png_structp png, png_const_charp message) {
+    if (strcmp(message, "truncated") == 0) {
+        gOutcome.sourceError = 2;
+    } else if (strcmp(message, "IDAT: CRC error") == 0 ||
+               strcmp(message, "IDAT: incorrect data check") == 0 ||
+               strcmp(message, "IDAT: invalid distance too far back") == 0 ||
+               strcmp(message, "IDAT: invalid code lengths set") == 0 ||
+               strcmp(message, "IDAT: invalid literal/length code") == 0 ||
+               strcmp(message, "IDAT: invalid distance code") == 0 ||
+               strcmp(message, "IDAT: invalid stored block lengths") == 0 ||
+               strcmp(message, "IDAT: invalid block type") == 0) {
+        gOutcome.sourceError = 3;
+    }
     png_longjmp(png, 1);
 }
 
@@ -712,12 +757,30 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
     }
     Scaler& scaler = *scalerp;
     uint8_t* volatile pixels = nullptr;
+    size_t volatile partialStride = 0;
+    int volatile partialPasses = 0;
+    bool volatile partialReady = false;
+    gOutcome.sourceError = 0;
     if (_setjmp(*png_set_longjmp_fn(png, _longjmp, sizeof(jmp_buf)))) {
+        bool partial = partialReady && pixels != nullptr &&
+                (gOutcome.sourceError == 2 || gOutcome.sourceError == 3);
+        if (partial) {
+            if (partialPasses == 1) memset(pixels, 0, partialStride);
+            while (scalerp->y < scalerp->ih && !region_done()) {
+                uint8_t* row = pixels + (partialPasses == 1 ? 0 : partialStride * scalerp->y);
+                if (!scaler_push(scalerp, row)) {
+                    partial = false;
+                    break;
+                }
+            }
+            partial = partial && scaler_done(scalerp) && sink_flush(sink);
+        }
         png_free(png, pixels);
         scaler_free(scalerp);
         arena_free(scalerp);
         png_destroy_read_struct(&png, &info, nullptr);
-        return false;
+        if (!partial && !headerOnly) gOutcome.sourceError = 0;
+        return partial;
     }
     png_set_read_fn(png, in, png_read_input);
     png_set_user_limits(png, kMaxDimension, kMaxDimension);
@@ -733,6 +796,10 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
     png_uint_32 iccLen = 0;
     int iccType = 0;
     if (png_get_iCCP(png, info, &iccName, &iccType, &icc, &iccLen) == PNG_INFO_iCCP) color_from_icc(icc, iccLen);
+    const int depth = png_get_bit_depth(png, info);
+    const int color = png_get_color_type(png, info);
+    gOutcome.bitDepth = static_cast<uint32_t>(depth);
+    gOutcome.hasAlpha = (color & PNG_COLOR_MASK_ALPHA) != 0 || png_get_valid(png, info, PNG_INFO_tRNS);
     if (headerOnly) {
         *outW = w;
         *outH = h;
@@ -740,17 +807,22 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
         png_destroy_read_struct(&png, &info, nullptr);
         return true;
     }
-    int depth = png_get_bit_depth(png, info);
-    int color = png_get_color_type(png, info);
     png_set_expand(png);
-    if (depth == 16) png_set_strip_16(png);
+    if (gWidePixels) {
+        png_set_expand_16(png);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        png_set_swap(png);
+#endif
+    } else if (depth == 16) {
+        png_set_strip_16(png);
+    }
     if (color == PNG_COLOR_TYPE_GRAY || color == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
     if (!(color & PNG_COLOR_MASK_ALPHA) && !png_get_valid(png, info, PNG_INFO_tRNS)) {
-        png_set_filler(png, 0xff, PNG_FILLER_AFTER);
+        png_set_filler(png, gWidePixels ? 0xffff : 0xff, PNG_FILLER_AFTER);
     }
     int passes = png_set_interlace_handling(png);
     png_read_update_info(png, info);
-    if (png_get_rowbytes(png, info) != static_cast<size_t>(w) * 4) png_error(png, "format");
+    if (png_get_rowbytes(png, info) != static_cast<size_t>(w) * (gWidePixels ? 8 : 4)) png_error(png, "format");
     if (gRegion.on) {
         if (!region_output(&scaler, w, h, sink)) png_error(png, "region");
     } else {
@@ -758,10 +830,13 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
         fit_box(w, h, maxW, maxH, &ow, &oh);
         if (!scaler_init(&scaler, w, h, ow, oh, sink) || !sink_header(sink, ow, oh)) png_error(png, "output");
     }
-    size_t stride = static_cast<size_t>(w) * 4;
+    size_t stride = static_cast<size_t>(w) * (gWidePixels ? 8 : 4);
     if (passes == 1) {
         // Row by row, one row in memory. A region stops once its last row is read.
         pixels = static_cast<uint8_t*>(png_malloc(png, stride));
+        partialStride = stride;
+        partialPasses = passes;
+        partialReady = true;
         for (uint32_t y = 0; y < h && !region_done(); y++) {
             png_read_row(png, pixels, nullptr);
             if (!scaler_push(&scaler, pixels)) png_error(png, "output");
@@ -770,6 +845,10 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
         // Interlaced: the passes fill the whole image, so it needs room in the arena for all of it.
         if (!arena_room(static_cast<uint64_t>(stride) * h + (1u << 20))) png_error(png, "interlaced image too large");
         pixels = static_cast<uint8_t*>(png_malloc(png, stride * h));
+        memset(pixels, 0, stride * h);
+        partialStride = stride;
+        partialPasses = passes;
+        partialReady = true;
         for (int pass = 0; pass < passes; pass++) {
             for (uint32_t y = 0; y < h; y++) png_read_row(png, pixels + stride * y, nullptr);
         }
@@ -777,6 +856,7 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
             if (!scaler_push(&scaler, pixels + stride * y)) png_error(png, "output");
         }
     }
+    if (!gRegion.on) png_read_end(png, info);
     bool done = scaler_done(&scaler);
     png_free(png, pixels);
     scaler_free(&scaler);
@@ -798,13 +878,26 @@ bool decode_png(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
 struct JpegError {
     jpeg_error_mgr mgr;
     jmp_buf jump;
+    volatile uint32_t sourceError;
 };
 
 void jpeg_fail(j_common_ptr cinfo) {
-    _longjmp(reinterpret_cast<JpegError*>(cinfo->err)->jump, 1);
+    JpegError* error = reinterpret_cast<JpegError*>(cinfo->err);
+    if (cinfo->err->msg_code == JERR_INPUT_EMPTY || cinfo->err->msg_code == JERR_INPUT_EOF) {
+        error->sourceError = 2;
+    }
+    _longjmp(error->jump, 1);
 }
 
-void jpeg_quiet(j_common_ptr, int) {}
+void jpeg_quiet(j_common_ptr cinfo, int level) {
+    if (level >= 0) return;
+    JpegError* error = reinterpret_cast<JpegError*>(cinfo->err);
+    if (cinfo->err->msg_code == JWRN_JPEG_EOF || cinfo->err->msg_code == JWRN_HIT_MARKER) {
+        if (error->sourceError == 0) error->sourceError = 2;
+    } else if (cinfo->err->msg_code == JWRN_HUFF_BAD_CODE) {
+        error->sourceError = 3;
+    }
+}
 
 void jpeg_quiet_output(j_common_ptr) {}
 
@@ -829,6 +922,8 @@ boolean jstream_fill(j_decompress_ptr cinfo) {
     JpegStream* s = reinterpret_cast<JpegStream*>(cinfo->src);
     size_t n = src_read(s->src, s->buf, kJpegChunk);
     if (n == 0) {
+        JpegError* error = reinterpret_cast<JpegError*>(cinfo->err);
+        if (error->sourceError == 0) error->sourceError = 2;
         s->buf[0] = 0xff;
         s->buf[1] = JPEG_EOI;
         n = 2;
@@ -887,7 +982,7 @@ bool emit_gain(const Gainmap& g, uint32_t boxW, uint32_t boxH, Sink* sink) {
 // photo SDR, as on Android, instead of failing it.
 bool gain_ready(const Gainmap& g, size_t room) {
     jpeg_decompress_struct cinfo;
-    JpegError err;
+    JpegError err = {};
     jpeg_progress_mgr progress = {};
     cinfo.err = jpeg_std_error(&err.mgr);
     err.mgr.error_exit = jpeg_fail;
@@ -918,7 +1013,7 @@ bool gain_ready(const Gainmap& g, size_t room) {
 bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool headerOnly, uint32_t* outW,
                      uint32_t* outH) {
     jpeg_decompress_struct cinfo;
-    JpegError err;
+    JpegError err = {};
     jpeg_progress_mgr progress = {};
     Scaler scaler = {};
     JpegStream stream = {};
@@ -927,7 +1022,9 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
     err.mgr.emit_message = jpeg_quiet;
     err.mgr.output_message = jpeg_quiet_output;
     gJpegDcOnly = false;
+    if (!gGainPass) gOutcome.sourceError = 0;
     if (_setjmp(err.jump)) {
+        if (!gGainPass && headerOnly) gOutcome.sourceError = err.sourceError;
         jpeg_destroy_decompress(&cinfo);
         return false;
     }
@@ -961,6 +1058,8 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
             free(icc);
         }
     }
+    gOutcome.hasAlpha = false;
+    gOutcome.bitDepth = 8;
     if (headerOnly) {
         *outW = cinfo.image_width;
         *outH = cinfo.image_height;
@@ -1123,10 +1222,18 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
         }
     }
     bool done = scaler_done(&scaler);
+    if (done && !gRegion.on) done = jpeg_finish_decompress(&cinfo);
+    const uint32_t sourceError = err.sourceError;
     scaler_free(&scaler);
     jpeg_destroy_decompress(&cinfo);
+    if (gGainPixels && sourceError != 0) {
+        gOutcome.sourceError = sourceError;
+        done = false;
+    }
     if (done && !gGainPass && gGainW != 0) done = emit_gain(gain, gainBoxW, gainBoxH, sink);
-    return done && sink_flush(sink);
+    done = done && sink_flush(sink);
+    if (done && !gGainPass) gOutcome.sourceError = sourceError;
+    return done;
 }
 
 bool decode_jpeg(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink, bool headerOnly,
@@ -1419,6 +1526,8 @@ size_t worker_memory() {
 // Worker exit codes. A signal (seccomp's kill, the CPU limit, the broker's kill at the wall deadline) or an exit code
 // other than these counts as internal: not a verdict on the file.
 constexpr int kExitOk = 0;
+constexpr int kExitIncomplete = 10;
+constexpr int kExitMalformed = 11;
 constexpr int kExitDecodeFailed = 3;
 constexpr int kExitLockdown = 4;
 constexpr int kExitUnsupported = 6;  // a valid file of a kind the VM does not decode
@@ -1616,10 +1725,14 @@ constexpr size_t kPrefixBytes = 1u << 20;
     Sink sink = {0, static_cast<uint8_t*>(arena_alloc(kStripeBytes)), 0};
     if (sink.buf == nullptr) worker_exit(kExitDecodeFailed);
     // A decode that failed: UNSUPPORTED when the decoder found a valid file of a kind it does not read.
-    auto failed = [] {
-        return gOutcome.unsupported ? kExitUnsupported
-               : arena_short()      ? (gSmallLane ? kExitBigLane : kExitBusy)
-                                    : kExitDecodeFailed;
+    auto failed = [&rq] {
+        if (arena_short()) return gSmallLane ? kExitBigLane : kExitBusy;
+        if (rq.op == kOpProbe && gOutcome.sourceError == 2) return kExitIncomplete;
+        return gOutcome.unsupported ? kExitUnsupported : kExitDecodeFailed;
+    };
+    auto complete = [] {
+        return gOutcome.sourceError == 2 ? kExitIncomplete
+                : gOutcome.sourceError == 3 ? kExitMalformed : kExitOk;
     };
     // A streamed JPEG or PNG (thumbnail or region): its start into the arena, the rest stays in the pipe.
     Src stream = {nullptr, 0, 0, -1, 0};
@@ -1638,6 +1751,11 @@ constexpr size_t kPrefixBytes = 1u << 20;
         data = pre;
         size = got;
     }
+    gWidePixels = request_pixel_format(rq) == 1;
+    if (gWidePixels && format != kFormatPng && format != kFormatAvif && format != kFormatHeif) {
+        gOutcome.unsupported = true;
+        worker_exit(failed());
+    }
     // Header-only and full decodes: from the stream when there is one, else from memory.
     auto decode = [&](uint32_t maxW, uint32_t maxH, bool headerOnly, uint32_t* w, uint32_t* h) {
         if (in < 0) return decode_any(format, data, size, maxW, maxH, &sink, headerOnly, w, h);
@@ -1652,7 +1770,8 @@ constexpr size_t kPrefixBytes = 1u << 20;
         put_le32(msg + 4, gOutcome.jpegPreview ? kFormatJpeg : format);
         put_le32(msg + 8, w);
         put_le32(msg + 12, h);
-        put_le32(msg + 16, animated && may_be_animated(format) ? 1 : 0);
+        put_le32(msg + 16, (animated && may_be_animated(format) ? 1u : 0u) |
+                (gOutcome.bitDepth << kProbeDepthShift) | (gOutcome.hasAlpha ? kProbeAlpha : 0) | kProbeMetadata);
         put_le32(msg + 20, gColorSpace);
         worker_exit(write_all(0, msg, sizeof(msg)) ? kExitOk : kExitDecodeFailed);
     }
@@ -1675,15 +1794,15 @@ constexpr size_t kPrefixBytes = 1u << 20;
         // A region of the stored image at full detail, never turned or mirrored (as Android's region decoder).
         gRotation = 0;
         gFlip = false;
-        gRegion = {true, rq.arg0, rq.arg1, rq.arg2, rq.arg3, rq.arg4, 0, 0, 0, 0, 0, 0, 0, 0};
-        if (!region_args_ok(rq.arg0, rq.arg1, rq.arg2, rq.arg3, rq.arg4)) worker_exit(kExitDecodeFailed);
+        gRegion = {true, rq.arg0, rq.arg1, rq.arg2, rq.arg3, request_sample(rq), 0, 0, 0, 0, 0, 0, 0, 0};
+        if (!region_args_ok(rq.arg0, rq.arg1, rq.arg2, rq.arg3, request_sample(rq))) worker_exit(kExitDecodeFailed);
         if (gSmallLane) {
             uint32_t dw = 0, dh = 0;
             if (!decode(0, 0, true, &dw, &dh)) worker_exit(failed());
             if (static_cast<uint64_t>(dw) * dh > kSmallPixels) worker_exit(kExitBigLane);
         }
         uint32_t w, h;
-        worker_exit(decode(kMaxDimension, kMaxDimension, false, &w, &h) ? kExitOk : failed());
+        worker_exit(decode(kMaxDimension, kMaxDimension, false, &w, &h) ? complete() : failed());
     }
     // Thumbnail: the rotation and the mirror come from the file's orientation (EXIF, or HEIF's irot and imir), read
     // first.
@@ -1704,7 +1823,7 @@ constexpr size_t kPrefixBytes = 1u << 20;
     // The box is for the image as shown. Turned by 90 or 270 degrees, the stored image fits it the other way round.
     bool turned = gRotation == 90 || gRotation == 270;
     uint32_t w, h;
-    worker_exit(decode(turned ? rq.arg1 : rq.arg0, turned ? rq.arg0 : rq.arg1, false, &w, &h) ? kExitOk : failed());
+    worker_exit(decode(turned ? rq.arg1 : rq.arg0, turned ? rq.arg0 : rq.arg1, false, &w, &h) ? complete() : failed());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1835,7 +1954,7 @@ constexpr int kZygoteMs = 10000;
 }
 
 // How a worker ended. kBusy: stopped for a reason outside the file (see kBusy in proto.h).
-enum class Ended { kClean, kDecodeFailed, kUnsupported, kBusy, kBigLane, kInternal };
+enum class Ended { kClean, kDecodeFailed, kUnsupported, kBusy, kBigLane, kInternal, kIncomplete, kMalformed };
 
 // The kernel's count of out-of-memory kills so far (/proc/vmstat).
 uint64_t oom_kills() {
@@ -1906,6 +2025,8 @@ Ended end_worker(Worker* w, bool kill) {
     if (ended.kind != 2) broker_fail();
     int status = ended.value;
     if (WIFEXITED(status) && WEXITSTATUS(status) == kExitOk) return Ended::kClean;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == kExitIncomplete) return Ended::kIncomplete;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == kExitMalformed) return Ended::kMalformed;
     if (WIFEXITED(status) && WEXITSTATUS(status) == kExitDecodeFailed) return Ended::kDecodeFailed;
     if (WIFEXITED(status) && WEXITSTATUS(status) == kExitUnsupported) return Ended::kUnsupported;
     if (WIFEXITED(status) && WEXITSTATUS(status) == kExitBusy) return Ended::kBusy;
@@ -1930,6 +2051,8 @@ Ended end_worker(Worker* w, bool kill) {
 
 int32_t status_of(Ended e) {
     switch (e) {
+        case Ended::kIncomplete:
+        case Ended::kMalformed:
         case Ended::kDecodeFailed: return kInvalid;
         case Ended::kUnsupported: return kUnsupported;
         case Ended::kBusy: return kBusy;
@@ -1941,6 +2064,20 @@ int32_t status_of(Ended e) {
 // The trailer's verdict for a worker that ended after its pixels were promised: never UNSUPPORTED there.
 int32_t late_status(Ended e) {
     return e == Ended::kUnsupported ? kInvalid : status_of(e);
+}
+
+bool partial_format(uint32_t format) {
+    return format == kFormatJpeg || format == kFormatPng || format == kFormatGif ||
+            format == kFormatWebp || format == kFormatBmp || format == kFormatWbmp;
+}
+
+int32_t complete_pixels_status(Ended ended, uint32_t format, uint32_t operation) {
+    if (ended == Ended::kClean) return kOk;
+    if (operation != kOpGainmap && partial_format(format)) {
+        if (ended == Ended::kIncomplete) return kIncomplete;
+        if (ended == Ended::kMalformed) return kMalformed;
+    }
+    return late_status(ended);
 }
 
 // A worker's output, the part kept while the file was streaming first, then the pipe. Like read_full.
@@ -2133,6 +2270,18 @@ bool opaque(const uint8_t* p, size_t n) {
     return true;
 }
 
+bool premultiplied_wide(const uint8_t* pixels, size_t length) {
+    if (length % 8 != 0) return false;
+    for (size_t at = 0; at < length; at += 8) {
+        const uint16_t alpha = load_wide16(pixels + at + 6);
+        if (alpha > 0x3c00) return false;
+        for (uint32_t component = 0; component < 3; component++) {
+            if (load_wide16(pixels + at + component * 2) > alpha) return false;
+        }
+    }
+    return true;
+}
+
 bool premultiplied(const uint8_t* p, size_t n) {
     for (size_t i = 0; i + 3 < n; i += 4) {
         if (p[i] > p[i + 3] || p[i + 1] > p[i + 3] || p[i + 2] > p[i + 3]) return false;
@@ -2258,12 +2407,14 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         Ended e = end_worker(w, n != static_cast<ssize_t>(sizeof(msg)));
         if (e != Ended::kClean || n != static_cast<ssize_t>(sizeof(msg))) {
             if (retry_busy(e, rq, format, w)) return serve_worker(c, rq, format, hook, w);
-            return send_failure(c, e == Ended::kClean ? kInvalid : status_of(e));
+            return send_failure(c, e == Ended::kIncomplete && partial_format(format)
+                    ? kIncomplete : e == Ended::kClean ? kInvalid : status_of(e));
         }
         uint32_t fmt = le32(msg + 4), pw = le32(msg + 8), ph = le32(msg + 12), anim = le32(msg + 16);
         const uint32_t cs = le32(msg + 20);
         if (memcmp(msg, "DPR2", 4) != 0 || !reported_format_ok(format, fmt) || pw == 0 || ph == 0 ||
-            pw > kMaxDimension || ph > kMaxDimension || !color_space_ok(cs) || anim > 1 || (anim == 1 && !may_be_animated(format))) {
+            pw > kMaxDimension || ph > kMaxDimension || !color_space_ok(cs) || !probe_metadata_ok(anim) ||
+            ((anim & 1) != 0 && !may_be_animated(format))) {
             return send_failure(c, kInvalid);
         }
         return send_reply(c, kOk, fmt, pw, ph, anim, 0, cs) && send_end(c, kOk);
@@ -2281,24 +2432,27 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
     }
     uint32_t tw = le32(hdr + 4), th = le32(hdr + 8), turn = le32(hdr + 12), cs = le32(hdr + 16);
     uint32_t gw = le32(hdr + 20), gh = le32(hdr + 24);
+    const bool wide = (cs & kWidePixels) != 0;
+    const uint32_t pixelFormat = wide ? 1 : 0;
     uint32_t rot = turn & ~kMirrored;
     bool turned = rot == 90 || rot == 270;
     bool box = hook || (turned ? (tw <= rq.arg1 && th <= rq.arg0) : (tw <= rq.arg0 && th <= rq.arg1));
     if (rq.op == kOpRegion) {
         // A region: at most the reply size its request allows, never turned, no gain map.
-        box = tw <= region_out(rq.arg2, rq.arg4) && th <= region_out(rq.arg3, rq.arg4) && turn == 0 && gw == 0;
+        box = tw <= region_out(rq.arg2, request_sample(rq)) && th <= region_out(rq.arg3, request_sample(rq)) && turn == 0 && gw == 0;
     }
     // The small lane's worker decodes at most kSmallPixels (larger sources go on to the big lane): a larger reply from
     // it is refused here, so the host never meets it.
-    uint64_t maxPixels = gSmallLane ? kSmallPixels : kMaxPixels;
+    uint64_t maxPixels = std::min(gSmallLane ? kSmallPixels : kMaxPixels, wide ? kMaxPixels / 2 : kMaxPixels);
     if (memcmp(hdr, "DSR4", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > maxPixels || !box ||
-        (rot != 0 && rot != 180 && !turned) || !color_space_ok(cs) ||
+        (rot != 0 && rot != 180 && !turned) || (cs & ~(kWidePixels | 7u)) != 0 || !color_space_ok(cs & ~kWidePixels) ||
+        pixelFormat != request_pixel_format(rq) || (wide && gw != 0) ||
         (gw == 0) != (gh == 0) || gw > tw || gh > th || static_cast<uint64_t>(gw) * gh > kMaxGainPixels ||
         (hook && gw != 0)) {
         end_worker(w, true);
         return send_failure(c, kInvalid);
     }
-    uint64_t base = static_cast<uint64_t>(tw) * th * 4;
+    uint64_t base = static_cast<uint64_t>(tw) * th * (wide ? 8 : 4);
     uint64_t gainPixels = static_cast<uint64_t>(gw) * gh * 4;
     uint64_t left = base + (gw != 0 ? kGainBlockBytes + gainPixels : 0);
     if (!send_reply(c, kOk, format, tw, th, turn, static_cast<uint32_t>(left), cs)) {
@@ -2344,7 +2498,7 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         // A worker that stops early, or sends a colour above alpha (only a compromised one does), ends here. The
         // promised length is kept with zeros and the trailer carries the verdict, so Android tells a bad file or a
         // failed worker from a broken link.
-        if (got != static_cast<ssize_t>(want) || !(inGain ? opaque(gStripe, want) : premultiplied(gStripe, want))) {
+        if (got != static_cast<ssize_t>(want) || !(inGain ? opaque(gStripe, want) : wide ? premultiplied_wide(gStripe, want) : premultiplied(gStripe, want))) {
             bool bad = got == static_cast<ssize_t>(want);
             Ended e = end_worker(w, true);
             verdict = bad ? kInvalid : late_status(e);
@@ -2367,7 +2521,7 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
     uint8_t extra;
     ssize_t more = worker_read(w, &extra, 1, w->deadline, kIdleMs);
     Ended e = end_worker(w, more != 0);
-    verdict = more != 0 ? kInvalid : e == Ended::kClean ? kOk : late_status(e);
+    verdict = more != 0 ? kInvalid : complete_pixels_status(e, format, rq.op);
     return send_end(c, verdict);
 }
 
@@ -2415,7 +2569,9 @@ bool serve_one(int c) {
     bool streamed = !hook && (format == kFormatJpeg || format == kFormatPng) &&
                     (rq.op == kOpThumbnail || rq.op == kOpRegion) && rq.inputLen > kMaxBufferedBytes;
     int32_t refuse = -1;
-    if (rq.op == kOpPing) {
+    if (!pixel_request_ok(rq)) {
+        refuse = kInvalid;
+    } else if (rq.op == kOpPing) {
         refuse = kOk;
     } else if (gSmallLane && (streamed || rq.inputLen > kSmallInputBytes || rq.op == kOpFrames)) {
         refuse = kBigLane;
@@ -2426,7 +2582,7 @@ bool serve_one(int c) {
     } else if ((rq.op == kOpThumbnail || rq.op == kOpFrames) &&
                (rq.arg0 == 0 || rq.arg1 == 0 || rq.arg0 > kMaxDimension || rq.arg1 > kMaxDimension)) {
         refuse = kInvalid;
-    } else if (rq.op == kOpRegion && !region_args_ok(rq.arg0, rq.arg1, rq.arg2, rq.arg3, rq.arg4)) {
+    } else if (rq.op == kOpRegion && !region_args_ok(rq.arg0, rq.arg1, rq.arg2, rq.arg3, request_sample(rq))) {
         refuse = kInvalid;
     }
     if (refuse >= 0) {

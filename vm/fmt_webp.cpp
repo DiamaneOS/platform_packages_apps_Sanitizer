@@ -57,7 +57,8 @@ bool fits(uint64_t bytes) {
 // Decodes data into rgba (premultiplied, external memory), scaled to ow x oh when that differs from w x h. With a
 // crop (cw > 0), only the part cx, cy, cw x ch of the image is decoded, and w x h is that part's size.
 bool decode_into(const uint8_t* data, size_t size, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint8_t* rgba,
-                 uint32_t cx = 0, uint32_t cy = 0, uint32_t cw = 0, uint32_t ch = 0) {
+                 uint32_t cx = 0, uint32_t cy = 0, uint32_t cw = 0, uint32_t ch = 0,
+                 uint32_t* sourceError = nullptr) {
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config)) return false;
     config.options.use_threads = 0;
@@ -78,10 +79,28 @@ bool decode_into(const uint8_t* data, size_t size, uint32_t w, uint32_t h, uint3
     config.output.u.RGBA.rgba = rgba;
     config.output.u.RGBA.stride = static_cast<int>(ow * 4);
     config.output.u.RGBA.size = static_cast<size_t>(ow) * oh * 4;
-    VP8StatusCode st = WebPDecode(data, size, &config);
+    bool done = false;
+    if (sourceError == nullptr) {
+        const VP8StatusCode status = WebPDecode(data, size, &config);
+        done = status == VP8_STATUS_OK && config.output.width == static_cast<int>(ow) &&
+                config.output.height == static_cast<int>(oh);
+    } else {
+        *sourceError = 0;
+        WebPIDecoder* decoder = WebPIDecode(nullptr, 0, &config);
+        if (decoder != nullptr) {
+            const VP8StatusCode status = WebPIAppend(decoder, data, size);
+            int rows = 0, width = 0, height = 0, stride = 0;
+            const uint8_t* pixels = WebPIDecGetRGB(decoder, &rows, &width, &height, &stride);
+            const bool shape = pixels == rgba && width == static_cast<int>(ow) &&
+                    height == static_cast<int>(oh) && stride == static_cast<int>(ow * 4) &&
+                    rows > 0 && rows <= static_cast<int>(oh);
+            done = shape && (status == VP8_STATUS_OK || status == VP8_STATUS_SUSPENDED);
+            if (done && status == VP8_STATUS_SUSPENDED) *sourceError = 2;
+            WebPIDelete(decoder);
+        }
+    }
     WebPFreeDecBuffer(&config.output);
-    return st == VP8_STATUS_OK && config.output.width == static_cast<int>(ow) &&
-           config.output.height == static_cast<int>(oh);
+    return done;
 }
 
 bool decode_still(const uint8_t* data, size_t size, const WebPBitstreamFeatures& f, uint32_t maxW, uint32_t maxH,
@@ -144,8 +163,9 @@ bool decode_still(const uint8_t* data, size_t size, const WebPBitstreamFeatures&
                                   f.has_alpha != 0))) {
         return false;
     }
-    uint8_t* rgba = static_cast<uint8_t*>(arena_alloc(out));
-    if (rgba == nullptr || !decode_into(data, size, w, h, ow, oh, rgba, cx, cy, cw, ch)) {
+    uint8_t* rgba = static_cast<uint8_t*>(arena_calloc(out, 1));
+    uint32_t sourceError = 0;
+    if (rgba == nullptr || !decode_into(data, size, w, h, ow, oh, rgba, cx, cy, cw, ch, &sourceError)) {
         arena_free(rgba);
         return false;
     }
@@ -161,7 +181,9 @@ bool decode_still(const uint8_t* data, size_t size, const WebPBitstreamFeatures&
     bool done = scaler_done(&scaler);
     scaler_free(&scaler);
     arena_free(rgba);
-    return done && sink_flush(sink);
+    done = done && sink_flush(sink);
+    if (done) gOutcome.sourceError = sourceError;
+    return done;
 }
 
 // The first frame of an animation, over a transparent canvas: the frame at its offset, decoded at full size, the rest

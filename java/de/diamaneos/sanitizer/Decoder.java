@@ -26,10 +26,10 @@ import java.util.Map;
 
 /**
  * The decode service's core: the queue, the cache, the VM and its restarts, and one memory budget for everything the
- * service holds for callers (their files while read and queued, pixels while received, decoded thumbnails until
- * fetched). Every way to fail ends in an answer the caller treats as fail closed: {@link #UNAVAILABLE} (ask again
- * later), {@link #NO_ROOM} (ask again shortly) or a VM status. Nothing here ever parses a file: the bytes go to the VM
- * as they are.
+ * service holds for callers (their files while read and queued, pixels from the VM's reply until the last cache entry
+ * or handle that holds them goes: {@link Charge}). Every way to fail ends in an answer the caller treats as fail
+ * closed: {@link #UNAVAILABLE} (ask again later), {@link #NO_ROOM} (ask again shortly) or a VM status. Nothing here
+ * ever parses a file: the bytes go to the VM as they are.
  *
  * <p>Fairness comes before memory: each lane (the package that supplied the bytes) may have at most
  * {@link #MAX_ACTIVE_PER_LANE} requests in the service and a share of the budget ({@link #MAX_LANE_BYTES}, and never
@@ -87,6 +87,17 @@ final class Decoder implements GuestLink.Budget {
     static volatile java.util.function.BiConsumer<Integer, Integer> sSentForTest;
     // Host checks only: told the VM start and every request sent to the VM, shared ones too, in the order sent.
     static volatile java.util.function.BiConsumer<Integer, Request> sAllSentForTest;
+    // Host checks only: runs where a reply's reserved pixels become the request's charge (a fault there).
+    static volatile Runnable sChargeForTest;
+
+    // Host checks only: a fault after the queue handed out a request, before run accounting.
+    static volatile java.util.function.Consumer<Request> sDequeuedForTest;
+
+    // Host checks only: another lane replaces the VM just after acquisition returns.
+    static volatile java.util.function.Consumer<GuestLink> sLinkedForTest;
+
+    // Host checks only: a fault when a lane first allocates its request holder.
+    static volatile Runnable sWorkerForTest;
 
     /** A request whose owner user is not known (IDecodeService.NO_USER): refused, never sent to the VM. */
     static final int NO_USER = -10000;
@@ -177,13 +188,24 @@ final class Decoder implements GuestLink.Budget {
     // leave: then however many lanes are busy, the next one always finds room, at least for small files.
     static final long MAX_HELD_BYTES = 128L << 20;
     static final long MAX_LANE_BYTES = GuestLink.MAX_BUFFERED_BYTES + GuestLink.MAX_BUFFERED_BYTES / 4 + (1L << 20);
-    // Requests one lane may have in the service at once (reading, queued or with the VM).
+    // Requests one lane may have in the service at once (reading, queued or with the VM). Reads of the callers'
+    // files have slots of their own (Reads).
     static final int MAX_ACTIVE_PER_LANE = 32;
-    // Reads that never ended (a stalled pipe or FUSE file): per lane, and in all.
-    static final int MAX_STUCK_PER_LANE = 2;
-    static final int MAX_STUCK = 16;
     // A file that made a worker die this many times is answered INVALID from then on.
     static final int STRIKES = 2;
+
+    /** One link and the start it belongs to, captured together under the VM lock. */
+    static final class Connection {
+        final GuestLink link;
+        final int generation;
+        final boolean reused;
+
+        Connection(GuestLink link, int generation, boolean reused) {
+            this.link = link;
+            this.generation = generation;
+            this.reused = reused;
+        }
+    }
 
     /** The VM as the decoder needs it (GuestVm, a fake one in the host checks). */
     interface Vm {
@@ -192,19 +214,19 @@ final class Decoder implements GuestLink.Budget {
 
         /**
          * A working link to the big or the small lane, starting the VM when needed. Throws when it does not come up
-         * within the deadline.
+         * within the deadline: the start it tried is stopped then.
          */
-        GuestLink link(boolean small, long deadline) throws IOException;
+        Connection link(boolean small, long deadline) throws IOException;
 
         void stop();
 
+        /** Stops that VM start, only while it is the current one: a later start is never stopped for an older one. */
+        void stop(int generation);
+
         boolean isRunning();
 
-        /** Whether the last link() of that lane handed back a connection made earlier. */
-        boolean lastLinkReused(boolean small);
-
-        /** Drops the lane's connection but keeps the VM. */
-        void dropLink(boolean small);
+        /** Drops only the captured connection, keeping any replacement connection and VM. */
+        void dropLink(boolean small, Connection connection);
 
         /** Whether the VM has the small lane. */
         boolean lanes();
@@ -241,13 +263,12 @@ final class Decoder implements GuestLink.Budget {
     private final ResultCache mCache = new ResultCache();
     private final Object mLock = new Object();
     private long mHeld;
-    private final Map<String, Long> mLaneHeld = new HashMap<>();
+    // Each lane's share of mHeld, changed in place: giving bytes back allocates nothing, so it cannot fail halfway.
+    private final Map<String, long[]> mLaneHeld = new HashMap<>();
     private final int[] mRefusals = new int[KINDS.length]; // guarded by mLock
     private long mRefusalLoggedAt = Long.MIN_VALUE; // guarded by mLock
     private int mRefusalsUnlogged; // guarded by mLock
     private final Map<String, Integer> mActive = new HashMap<>();
-    private final Map<String, Integer> mStuck = new HashMap<>();
-    private int mStuckTotal;
     // Per owner user and file: one user's strikes never count for another's copy of the file.
     private final Map<String, Integer> mStrikes = new LinkedHashMap<String, Integer>(64, 0.75f, true) {
         @Override
@@ -286,13 +307,12 @@ final class Decoder implements GuestLink.Budget {
     private long mSwitchStarted = -1; // when the last switch was decided, -1 once its first answer came
     private int mSwitches, mCleans, mRecycles, mEarly;
     // A turn: the requests a restart was for go into the fresh run before anything else, so none of them is passed
-    // over by another switch. Shared images of any user (mTurnShared), or requests of mTurnUser, that came no later
-    // than mTurnSeq. Planned with the restart (mTurnPending), under way from its end until none of them is queued.
+    // over by another switch. At most TURN_REQUESTS of them, named when the restart is decided (the one it is for and
+    // the oldest others). Planned with the restart (mTurnPending), under way from its end until each of them ended:
+    // one the small lane sends on to the big lane stays in the turn.
     private boolean mTurnPending;
     private boolean mTurn;
-    private boolean mTurnShared;
-    private int mTurnUser = ANY_USER;
-    private long mTurnSeq;
+    private final java.util.HashSet<Scheduler.Job> mTurnMembers = new java.util.HashSet<>();
     private long mLastBackgroundTurn = Long.MIN_VALUE / 2; // when the last turn for aged background work was decided
     // Where requests meet the VM: the VM start (generation), the user whose per-user content it holds, and every user
     // whose image it got. And the requests in it now: one alone there when the VM went down is its likely cause.
@@ -338,14 +358,11 @@ final class Decoder implements GuestLink.Budget {
 
     // --- Admission and memory ---------------------------------------------------------------------------------------
 
-    /** Lets a request of this lane into the service, or refuses it (its lane is busy or stuck). Pair with leave. */
+    /** Lets a request of this lane into the service, or refuses it (its lane is busy). Pair with leave. */
     boolean admit(String lane) {
         synchronized (mLock) {
             int active = mActive.getOrDefault(lane, 0);
-            if (active >= MAX_ACTIVE_PER_LANE || mStuck.getOrDefault(lane, 0) >= MAX_STUCK_PER_LANE
-                    || mStuckTotal >= MAX_STUCK) {
-                return false;
-            }
+            if (active >= MAX_ACTIVE_PER_LANE) return false;
             mActive.put(lane, active + 1);
             return true;
         }
@@ -358,38 +375,84 @@ final class Decoder implements GuestLink.Budget {
         }
     }
 
-    /** A read of this lane did not end in time. Counted until it does end (if ever). */
-    void stuck(String lane, int delta) {
-        synchronized (mLock) {
-            int n = mStuck.getOrDefault(lane, 0) + delta;
-            if (n <= 0) mStuck.remove(lane); else mStuck.put(lane, n);
-            mStuckTotal += delta;
-        }
-    }
-
     /** GuestLink takes the memory for a reply's pixels. */
     @Override
     public boolean reserve(String lane, long n) {
         return reserve(lane, n, FOR_REPLY);
     }
 
-    /** Takes n bytes for lane, or refuses: the refusal is counted for kind (FOR_*) and logged. */
+    /**
+     * Takes n bytes for lane, or refuses: the refusal is counted for kind (FOR_*) and logged. Pixels only the result
+     * cache still holds go first (the least recently used), so the cache never stands in a request's way: any lane's
+     * when all lanes hold too much, only this lane's own when it is at its own limit (another lane's would not help).
+     */
     boolean reserve(String lane, long n, int kind) {
         long laneHeld;
         long held;
-        synchronized (mLock) {
-            laneHeld = mLaneHeld.getOrDefault(lane, 0L);
-            long others = mHeld - laneHeld;
-            if (n >= 0 && mHeld + n <= MAX_HELD_BYTES && laneHeld + n <= MAX_LANE_BYTES
-                    && (laneHeld + n) * 2 <= MAX_HELD_BYTES - others) {
-                mHeld += n;
-                mLaneHeld.put(lane, laneHeld + n);
-                return true;
+        for (;;) {
+            boolean ownLimit;
+            synchronized (mLock) {
+                long[] own = mLaneHeld.get(lane);
+                laneHeld = own != null ? own[0] : 0;
+                long others = mHeld - laneHeld;
+                if (n >= 0 && mHeld + n <= MAX_HELD_BYTES && laneHeld + n <= MAX_LANE_BYTES
+                        && (laneHeld + n) * 2 <= MAX_HELD_BYTES - others) {
+                    if (own == null) {
+                        own = new long[1];
+                        mLaneHeld.put(lane, own); // nothing taken yet if this fails
+                    }
+                    own[0] += n;
+                    mHeld += n;
+                    return true;
+                }
+                held = mHeld;
+                ownLimit = laneHeld + n > MAX_LANE_BYTES;
             }
-            held = mHeld;
+            if (n < 0 || !mCache.evictOnlyHeldHere(ownLimit ? lane : null)) break;
         }
         refused(kind, lane, n, "the lane holds " + laneHeld + ", all lanes " + held + " of " + MAX_HELD_BYTES);
         return false;
+    }
+
+    /**
+     * The budget of one pixel allocation of a VM reply, taken once when its pixels are read (GuestLink, FOR_REPLY)
+     * and given back once, when the last reference goes: the request until its caller takes it or gives up, the
+     * result cache, and each handle a caller holds. It stays charged to the lane that made the request (owner user
+     * and package), whoever holds a reference: a cache hit of another lane of the same user takes one more reference
+     * to the same charge, never a second one.
+     */
+    static final class Charge {
+        private final Decoder mBudget;
+        final String lane;
+        final long bytes;
+        private int mRefs = 1;
+
+        Charge(Decoder budget, String lane, long bytes) {
+            mBudget = budget;
+            this.lane = lane;
+            this.bytes = bytes;
+        }
+
+        /** One more reference: given back with release. */
+        synchronized Charge retain() {
+            if (mRefs <= 0) throw new IllegalStateException("charge given back already");
+            mRefs++;
+            return this;
+        }
+
+        /** Gives back one reference: the last one gives the bytes back to the budget. */
+        void release() {
+            boolean last;
+            synchronized (this) {
+                if (mRefs <= 0) throw new IllegalStateException("charge given back twice");
+                last = --mRefs == 0;
+            }
+            if (last) mBudget.release(lane, bytes);
+        }
+
+        synchronized int refs() {
+            return mRefs;
+        }
     }
 
     /**
@@ -420,13 +483,19 @@ final class Decoder implements GuestLink.Budget {
         }
     }
 
+    // Host checks only: runs in release, before the ledger changes (a fault there).
+    static volatile Runnable sReleaseForTest;
+
+    /** Gives n bytes of lane back. Allocates nothing: the total and the lane's share change together or not at all. */
     @Override
     public void release(String lane, long n) {
         if (n == 0) return;
         synchronized (mLock) {
+            Runnable fault = sReleaseForTest;
+            if (fault != null) fault.run();
+            long[] own = mLaneHeld.get(lane);
             mHeld -= n;
-            long laneHeld = mLaneHeld.getOrDefault(lane, 0L) - n;
-            if (laneHeld <= 0) mLaneHeld.remove(lane); else mLaneHeld.put(lane, laneHeld);
+            if (own != null && (own[0] -= n) <= 0) mLaneHeld.remove(lane);
         }
     }
 
@@ -434,6 +503,19 @@ final class Decoder implements GuestLink.Budget {
         synchronized (mLock) {
             return mHeld;
         }
+    }
+
+    /** Bytes the lane holds now. */
+    long laneHeld(String lane) {
+        synchronized (mLock) {
+            long[] own = mLaneHeld.get(lane);
+            return own != null ? own[0] : 0;
+        }
+    }
+
+    /** Bytes the result cache holds now (its entries' pixels, some of them also held by handles). */
+    long cacheBytes() {
+        return mCache.bytes();
     }
 
     /** Starts the VM in the background, so the first request does not wait for it. */
@@ -486,7 +568,7 @@ final class Decoder implements GuestLink.Budget {
     /** One request to the VM, with its answer once done. */
     static final class Request extends Scheduler.Job {
         final int op, a, b;
-        int c, d, e; // a region's width, height and sample size (GuestLink.OP_REGION), else 0
+        int c, d, e; // thumbnail format in c, region width, height and encoded sample in c, d, e
         volatile byte[] file; // dropped with its budget once the VM's big lane replies
         // user (Scheduler.Job): the Android user whose image this is. Answers are cached per user (ResultCache).
         private boolean mInVm; // counted in Decoder.mInVm while a lane thread has it
@@ -508,6 +590,9 @@ final class Decoder implements GuestLink.Budget {
         volatile byte[] sentDigest;
         volatile int status = UNAVAILABLE;
         volatile GuestLink.Answer answer;
+        // The answer's pixels' budget (Charge), this request's reference to it: the waiting caller's once the request
+        // returns to it (takeCharge), given back here when the caller gave up.
+        private Charge mCharge;
         volatile boolean died; // a worker died, or the link broke, on this file
 
         Request(int op, int a, int b, byte[] file, int len, long reserved, String lane, boolean userWaiting,
@@ -539,6 +624,31 @@ final class Decoder implements GuestLink.Budget {
             return this;
         }
 
+        /**
+         * The reference to the answer's pixels' budget, taken once: the caller keeps it with the pixels (a handle) or
+         * gives it back (Charge.release). Null when the answer has no pixels charged.
+         */
+        synchronized Charge takeCharge() {
+            Charge c = mCharge;
+            mCharge = null;
+            return c;
+        }
+
+        /** Gives back this request's reference to the answer's pixels' budget, if it still has one. */
+        void releaseCharge() {
+            Charge c = takeCharge();
+            if (c != null) c.release();
+        }
+
+        synchronized void setCharge(Charge c) {
+            if (mCharge != null) mCharge.release();
+            mCharge = c;
+        }
+
+        synchronized Charge charge() {
+            return mCharge;
+        }
+
         /** The budget held for the input, taken once: the caller gives it back. */
         synchronized long takeInput() {
             long n = mInput;
@@ -558,53 +668,72 @@ final class Decoder implements GuestLink.Budget {
      * back here or by the worker thread, exactly once.
      */
     Request run(Request r) {
-        if (r.user == NO_USER || r.user < ANY_USER) {
-            // Whose image this is was not said: never cached, never sent to the VM.
-            Log.w(TAG, "request with no owner user refused");
-            release(r.lane, r.takeInput());
-            closeSource(r);
-            return r;
-        }
-        String digest = null;
-        Object key = null;
-        if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK) {
-            byte[] d = r.source != null ? r.digest : ResultCache.digest(r.file, r.len);
-            digest = hex(d);
-            key = ResultCache.key(d, r.op, r.a, r.b, r.c, r.d, r.e, r.user);
-            r.cacheKey = key;
-            r.digestHex = digest;
-            GuestLink.Answer hit = mCache.get(key);
-            if (hit != null) {
-                release(r.lane, r.takeInput());
-                closeSource(r);
-                r.answer = hit;
-                r.status = hit.status;
-                return r;
-            }
-            if (poisoned(r.user, digest)) {
-                // It brought the VM down a short while ago: "unavailable" at once, nothing sent.
+        boolean transferred = false;
+        try {
+            if (r.user == NO_USER || r.user < ANY_USER) {
+                // Whose image this is was not said: never cached, never sent to the VM.
+                Log.w(TAG, "request with no owner user refused");
                 release(r.lane, r.takeInput());
                 closeSource(r);
                 return r;
             }
-        }
-        // Animations always take the big lane (the small lane answers them BIG_LANE).
-        boolean small = mVm.lanes() && r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK
-                && r.op != GuestLink.OP_FRAMES && r.source == null && r.len <= GuestLink.SMALL_INPUT_BYTES;
-        if (!offer(small ? mSmall : mScheduler, r)) {
-            release(r.lane, r.takeInput());
-            closeSource(r);
-            return r;
+            String digest = null;
+            Object key = null;
+            if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK) {
+                byte[] d = r.source != null ? r.digest : ResultCache.digest(r.file, r.len);
+                digest = hex(d);
+                key = ResultCache.key(d, r.op, r.a, r.b, r.c, r.d, r.e, r.user);
+                r.cacheKey = key;
+                r.digestHex = digest;
+                ResultCache.Hit hit = mCache.get(key);
+                if (hit != null) {
+                    // The cached pixels' own charge, one more reference for this caller: never charged twice. The request
+                    // holds it before anything else happens.
+                    r.setCharge(hit.charge);
+                    r.answer = hit.answer;
+                    r.status = hit.answer.status;
+                    release(r.lane, r.takeInput());
+                    closeSource(r);
+                    return r;
+                }
+                if (poisoned(r.user, digest)) {
+                    // It brought the VM down a short while ago: "unavailable" at once, nothing sent.
+                    release(r.lane, r.takeInput());
+                    closeSource(r);
+                    return r;
+                }
+            }
+            // Animations always take the big lane (the small lane answers them BIG_LANE).
+            boolean small = mVm.lanes() && r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK
+                    && r.op != GuestLink.OP_FRAMES && r.source == null && r.len <= GuestLink.SMALL_INPUT_BYTES;
+            transferred = offer(small ? mSmall : mScheduler, r);
+            if (!transferred) {
+                release(r.lane, r.takeInput());
+                closeSource(r);
+                return r;
+            }
+        } catch (Throwable failure) {
+            if (!transferred) r.releaseCharge();
+            throw failure;
+        } finally {
+            if (!transferred) {
+                try { closeSource(r); } finally { releaseInput(r); }
+            }
         }
         boolean done = false;
         try {
             done = r.await(mClock);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            done = !r.abandon(); // done just now: its answer is this caller's all the same
         }
         if (done) return r;
         // Given up: the caller gets UNAVAILABLE and nothing it could read half written. The worker thread may still
-        // finish the request, and its answer is cached then (settle).
+        // finish the request, its answer is cached then (settle), and it gives back the request's charge.
+        synchronized (mUsers) {
+            leftTurn(r);
+            mUsers.notifyAll();
+        }
         Request late = new Request(r.op, r.a, r.b, null, r.len, 0, r.lane, r.userWaiting, r.deadline);
         late.user = r.user;
         late.shared = r.shared;
@@ -621,7 +750,7 @@ final class Decoder implements GuestLink.Budget {
         if (r.cacheKey == null) return;
         boolean sameFile = r.source == null || java.util.Arrays.equals(r.digest, r.sentDigest);
         if (r.answer != null && r.status != UNAVAILABLE && sameFile) {
-            mCache.put(r.cacheKey, r.answer);
+            mCache.put(r.cacheKey, r.answer, r.charge());
         } else if (r.died && sameFile) {
             if (r.vmDown) poison(r); else strike(r.digestHex, r.cacheKey, r);
         }
@@ -638,7 +767,7 @@ final class Decoder implements GuestLink.Budget {
             // Twice now: not bad luck but the file. Answered INVALID and remembered.
             GuestLink.Answer a = new GuestLink.Answer();
             a.status = GuestLink.INVALID;
-            mCache.put(key, a);
+            mCache.put(key, a, null);
             r.answer = a;
             r.status = GuestLink.INVALID;
         }
@@ -690,48 +819,123 @@ final class Decoder implements GuestLink.Budget {
         return true;
     }
 
+    // A lane's thread. It never ends: anything that fails while it takes, runs or ends a request (out of memory
+    // included) is logged and it takes the next.
     private void loop(Scheduler queue, boolean small) {
+        Worker worker = null;
         for (;;) {
-            Request r;
             try {
-                r = take(queue);
-            } catch (InterruptedException e) {
-                return;
-            }
-            long started = mClock.now();
-            try {
-                if (r.deadline > started) handle(r, small);
+                if (worker == null) {
+                    Runnable initial = sWorkerForTest;
+                    if (initial != null) initial.run();
+                    worker = new Worker();
+                }
+                serve(queue, small, worker);
             } catch (Throwable t) {
-                // Out of memory included: this request is unavailable, the service stays up.
-                Log.e(TAG, "request failed", t);
+                try {
+                    Log.e(TAG, (small ? "small" : "big") + " lane: a request failed, it goes on", t);
+                    Thread.sleep(LOOK_AGAIN_MILLIS);
+                } catch (Throwable again) {
+                    // goes on
+                }
+            }
+        }
+    }
+
+    // Allocated once per lane. The queue assigns the request before removing it from its own custody.
+    private static final class Worker implements java.util.function.Consumer<Scheduler.Job> {
+        Request request;
+
+        @Override public void accept(Scheduler.Job job) {
+            request = (Request) job;
+        }
+    }
+
+    // One request of a lane: claimed before dequeue, run and ended, including failure inside take.
+    private void serve(Scheduler queue, boolean small, Worker worker) {
+        long started = 0;
+        try {
+            Request r = take(queue, worker);
+            started = mClock.now();
+            if (r.deadline > started && !r.abandoned()) handle(r, small);
+        } catch (InterruptedException e) {
+            Log.e(TAG, (small ? "small" : "big") + " lane interrupted, it goes on");
+        } catch (Throwable t) {
+            Request r = worker.request;
+            if (r != null) {
                 r.status = UNAVAILABLE;
                 r.answer = null;
                 r.bigLane = false;
+            }
+            Log.e(TAG, "request failed", t);
+        } finally {
+            try {
+                if (worker.request != null) end(worker.request, started, small);
             } finally {
-                if (sTimingLog) {
-                    Log.i(TAG_TIMING, (small ? "small" : "big") + " caller " + r.lane + " op " + r.op + " urgent "
-                            + r.userWaiting + " bytes " + r.len + " wait " + (started - r.queuedAt) + " ms vm "
-                            + (mClock.now() - started) + " ms status " + r.status + (r.bigLane ? " to big lane" : ""));
-                }
-                done(r, started);
-                boolean onward = false;
-                if (r.bigLane) {
-                    // The small lane found it too large: on to the big lane, input and all, still waited on.
-                    r.bigLane = false;
-                    onward = offer(mScheduler, r);
-                    if (!onward) r.status = UNAVAILABLE;
-                }
-                if (!onward) {
-                    if (r.source != null) r.sentDigest = r.source.sentDigest();
-                    settle(r);
-                    closeSource(r);
+                worker.request = null;
+            }
+        }
+    }
+
+    /**
+     * The request leaves the VM: counted out (done), sent on to the big lane, or settled and answered. Each step runs
+     * whatever the one before did, so a failure in any of them (the cache's own memory, say) never keeps the input,
+     * the reply's pixels or the source, and the caller is always told. Caching is a bonus: a failed insertion only
+     * costs the next caller a second decode.
+     */
+    private void end(Request r, long started, boolean small) {
+        try {
+            if (sTimingLog) {
+                Log.i(TAG_TIMING, (small ? "small" : "big") + " caller " + r.lane + " op " + r.op + " urgent "
+                        + r.userWaiting + " bytes " + r.len + " wait " + (started - r.queuedAt) + " ms vm "
+                        + (mClock.now() - started) + " ms status " + r.status + (r.bigLane ? " to big lane" : ""));
+            }
+        } catch (Throwable t) {
+            // a log line is no reason to keep anything
+        }
+        try {
+            done(r, started);
+        } catch (Throwable t) {
+            // the caller is told all the same, below
+        }
+        if (r.bigLane && !r.abandoned()) {
+            // The small lane found it too large: on to the big lane, input and all, still waited on.
+            r.bigLane = false;
+            boolean onward = false;
+            try {
+                onward = offer(mScheduler, r);
+            } catch (Throwable t) {
+                // The small worker still holds the request. Cleanup below also covers failed diagnostic allocation.
+            }
+            if (onward) return;
+            r.status = UNAVAILABLE;
+            r.answer = null;
+        }
+        synchronized (mUsers) {
+            leftTurn(r);
+        }
+        try {
+            if (r.source != null) r.sentDigest = r.source.sentDigest();
+            settle(r);
+        } catch (Throwable t) {
+            Log.e(TAG, "a request's answer was not cached", t);
+        } finally {
+            try {
+                closeSource(r);
+            } finally {
+                try {
                     releaseInput(r);
-                    GuestLink.Answer a = r.answer;
-                    if (a != null && a.reserved > 0) {
-                        release(r.lane, a.reserved);
-                        a.reserved = 0;
+                } finally {
+                    try {
+                        GuestLink.Answer a = r.answer;
+                        if (a != null && a.reserved > 0) {
+                            release(r.lane, a.reserved); // pixels never made a charge
+                            a.reserved = 0;
+                        }
+                    } finally {
+                        // The waiting caller takes the request's charge with the request, else it goes back here.
+                        if (!r.finish()) r.releaseCharge();
                     }
-                    r.finish();
                 }
             }
         }
@@ -763,7 +967,7 @@ final class Decoder implements GuestLink.Budget {
         if (mLaneLock[other].tryLock()) {
             try {
                 long deadline = mClock.now() + 3000;
-                mVm.link(!small, deadline).ping(deadline);
+                mVm.link(!small, deadline).link.ping(deadline);
                 return true;
             } catch (IOException e) {
                 return false;
@@ -788,22 +992,24 @@ final class Decoder implements GuestLink.Budget {
             if (now < mNextStart && !mVm.isRunning()) return; // backing off: UNAVAILABLE
         }
         for (int attempt = 0; ; attempt++) {
-            GuestLink link;
+            Connection connection;
             boolean up = mVm.isRunning();
             try {
-                link = mVm.link(small, mClock.now() + LINK_BUDGET_MILLIS);
+                connection = mVm.link(small, mClock.now() + LINK_BUDGET_MILLIS);
             } catch (IOException e) {
                 Log.w(TAG, "VM not available: " + e.getMessage());
-                mVm.stop();
                 backOff();
                 return;
             }
-            int generation = mVm.generation();
+            GuestLink link = connection.link;
+            java.util.function.Consumer<GuestLink> linked = sLinkedForTest;
+            if (linked != null) linked.accept(link);
+            int generation = connection.generation;
             java.util.function.BiConsumer<Integer, Integer> watch = sSentForTest;
             if (!bind(r, generation, up)) {
                 // A VM start that held another user's image: refused here, whatever the queue did, and that VM goes.
                 r.status = UNAVAILABLE;
-                mVm.stop();
+                mVm.stop(generation);
                 return;
             }
             r.mSentTo = generation;
@@ -812,12 +1018,27 @@ final class Decoder implements GuestLink.Budget {
             if (all != null) all.accept(generation, r);
             // The call's budget starts once the link is up: a slow VM start never eats into the decode's time.
             long budget = mClock.now() + CALL_BUDGET_MILLIS;
-            boolean reused = mVm.lastLinkReused(small);
+            boolean reused = connection.reused;
             // The big lane's reply ends the input's use: no second attempt follows. A small-lane reply may still send
             // the request on to the big lane, so its (small) input stays until the request ends.
             link.setBudget(this, r.lane, small ? null : () -> releaseInput(r));
             try {
                 GuestLink.Answer a = call(link, r, budget);
+                // The reply's pixels are charged to the request's lane until their last reference goes. The link
+                // handed their reservation over with the answer: it becomes the request's charge, or goes back here
+                // whatever fails on the way.
+                long reserved = a.reserved;
+                a.reserved = 0;
+                if (reserved > 0) {
+                    try {
+                        Runnable fault = sChargeForTest;
+                        if (fault != null) fault.run();
+                        r.setCharge(new Charge(this, r.lane, reserved));
+                    } catch (Throwable t) {
+                        release(r.lane, reserved);
+                        throw t;
+                    }
+                }
                 synchronized (mStartLock) {
                     mBackoff = BACKOFF_MIN;
                 }
@@ -852,7 +1073,7 @@ final class Decoder implements GuestLink.Budget {
                 // This service failed (its own heap), not the VM and not the file: the connection is gone, nothing
                 // else changes.
                 Log.w(TAG, "service failed during the call: " + e.getMessage());
-                mVm.dropLink(small);
+                mVm.dropLink(small, connection);
                 r.status = UNAVAILABLE;
                 return;
             } catch (IOException e) {
@@ -863,7 +1084,7 @@ final class Decoder implements GuestLink.Budget {
                     r.status = UNAVAILABLE;
                     r.died = r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK;
                     r.vmDown = r.died;
-                    mVm.stop();
+                    mVm.stop(generation);
                     backOff();
                     return;
                 }
@@ -876,7 +1097,7 @@ final class Decoder implements GuestLink.Budget {
                     // Past the deadline while the other lane still answers: the VM is slow, not broken. This
                     // connection goes (the broker sees it closed when its worker is done), the VM stays, no strike.
                     Log.w(TAG, "VM slow on this lane, the other lane answers: " + e.getMessage());
-                    mVm.dropLink(small);
+                    mVm.dropLink(small, connection);
                     r.status = UNAVAILABLE;
                     return;
                 }
@@ -884,7 +1105,7 @@ final class Decoder implements GuestLink.Budget {
                     // A connection kept from earlier that died meanwhile, before it said anything: connect again
                     // once before calling the VM broken.
                     Log.i(TAG, "kept VM connection was dead, connecting again: " + e.getMessage());
-                    mVm.dropLink(small);
+                    mVm.dropLink(small, connection);
                     if (r.source != null) r.source.rewind();
                     continue;
                 }
@@ -896,7 +1117,7 @@ final class Decoder implements GuestLink.Budget {
                 r.status = UNAVAILABLE;
                 r.died = r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK;
                 r.vmDown = r.died;
-                mVm.stop();
+                mVm.stop(generation);
                 backOff();
                 return;
             }
@@ -938,7 +1159,7 @@ final class Decoder implements GuestLink.Budget {
      * handed out too, of any user: it is answered "unavailable" and never runs. A restart waits here until the
      * requests in the VM are done, then one lane thread stops the VM.
      */
-    private Request take(Scheduler queue) throws InterruptedException {
+    private Request take(Scheduler queue, Worker worker) throws InterruptedException {
         for (;;) {
             int from;
             int to;
@@ -946,9 +1167,9 @@ final class Decoder implements GuestLink.Budget {
             String held;
             synchronized (mUsers) {
                 final long now = mClock.now();
-                Scheduler.Job expired = queue.pollExpired(now);
+                Scheduler.Job expired = queue.pollExpired(now, worker);
                 if (expired != null) return (Request) expired;
-                if (mTurn && !turnLeft(now)) mTurn = false;
+                if (mTurn && mTurnMembers.isEmpty()) mTurn = false;
                 if (!mRestart && !mTurn) decide(now);
                 if (!mRestart) {
                     final long ownFirst = ownFirstSeq(now);
@@ -956,9 +1177,11 @@ final class Decoder implements GuestLink.Budget {
                             && (ownFirst != Long.MAX_VALUE || now - mLastUserWork < HOLD_PAUSE_MILLIS);
                     if (!mTurn) sharedAfterHold(now, browsing, ownFirst);
                     Scheduler.Job j = mRestart ? null
-                            : queue.poll(x -> mayRun((Request) x, now, browsing, ownFirst));
+                            : queue.poll(x -> mayRun((Request) x, now, browsing, ownFirst), worker);
                     if (j != null) {
                         Request r = (Request) j;
+                        java.util.function.Consumer<Request> fault = sDequeuedForTest;
+                        if (fault != null) fault.accept(r);
                         took(r, now);
                         return r;
                     }
@@ -972,15 +1195,29 @@ final class Decoder implements GuestLink.Budget {
                     continue;
                 }
                 // Nothing in the VM now: this thread stops the VM, outside the lock.
-                mSwitching = true;
                 from = mVmUser;
                 to = mRestartTo;
                 kind = mRestartKind;
                 held = mRunUsers.toString();
+                mSwitching = true;
             }
             long stopStarted = mClock.now();
-            boolean wasRunning = mVm.isRunning();
-            if (wasRunning) mVm.stop();
+            boolean wasRunning = false;
+            boolean stoppedOk = false;
+            try {
+                wasRunning = mVm.isRunning();
+                if (wasRunning) mVm.stop();
+                stoppedOk = true;
+            } finally {
+                if (!stoppedOk) {
+                    // The stop failed: the restart stays decided, so the run takes nothing until a later try stopped
+                    // the VM, and the next try may start.
+                    synchronized (mUsers) {
+                        mSwitching = false;
+                        mUsers.notifyAll();
+                    }
+                }
+            }
             long stopped = mClock.now();
             synchronized (mUsers) {
                 mVmUser = to;
@@ -991,7 +1228,7 @@ final class Decoder implements GuestLink.Budget {
                 mRunSince = stopped;
                 mRestart = false;
                 mSwitching = false;
-                mTurn = mTurnPending;
+                mTurn = mTurnPending && !mTurnMembers.isEmpty();
                 mTurnPending = false;
                 if (kind == SWITCH || kind == SHARED) mSwitches++;
                 if (kind == EARLY) mEarly++;
@@ -1119,34 +1356,31 @@ final class Decoder implements GuestLink.Budget {
             }
         }
         if (due == null) return;
-        shared.sort((x, y) -> Long.compare(x.seq, y.seq));
-        long bound = shared.get(Math.min(TURN_REQUESTS, shared.size()) - 1).seq;
         startRestart(ANY_USER, due.user, SHARED, "a shared image held past its wait, the run holds per-user content"
                 + " of user " + mVmUser, now);
-        planTurn(true, ANY_USER, Math.max(bound, due.seq));
+        planTurn(due, shared);
     }
 
-    // With mUsers held: the requests of the next turn, begun once the restart decided now is done.
-    private void planTurn(boolean shared, int user, long seq) {
+    // With mUsers held: the requests of the next turn, begun once the restart decided now is done: the one it is for,
+    // and of the others the oldest, TURN_REQUESTS in all.
+    private void planTurn(Scheduler.Job trigger, java.util.List<Scheduler.Job> others) {
+        others.sort((x, y) -> Long.compare(x.seq, y.seq));
+        mTurnMembers.clear();
+        mTurnMembers.add(trigger);
+        for (int i = 0; i < others.size() && mTurnMembers.size() < TURN_REQUESTS; i++) {
+            mTurnMembers.add(others.get(i));
+        }
         mTurnPending = true;
-        mTurnShared = shared;
-        mTurnUser = user;
-        mTurnSeq = seq;
     }
 
     // With mUsers held: whether the request is one of the turn's.
     private boolean inTurn(Scheduler.Job j) {
-        return j.seq <= mTurnSeq && (mTurnShared ? j.shared : j.user == mTurnUser);
+        return mTurnMembers.contains(j);
     }
 
-    // With mUsers held: whether a request of the turn is still queued.
-    private boolean turnLeft(long now) {
-        for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
-            for (Scheduler.Job j : queue.queued()) {
-                if (j.user != ANY_USER && j.deadline > now && inTurn(j)) return true;
-            }
-        }
-        return false;
+    // With mUsers held: a request ended (not sent on to the big lane): it leaves the turn. Allocates nothing.
+    private void leftTurn(Request r) {
+        if (mTurnMembers.remove(r) && mTurnMembers.isEmpty() && !mTurnPending) mTurn = false;
     }
 
     // With mUsers held: whether another user than this one has a queued per-user request it waits on.
@@ -1221,7 +1455,7 @@ final class Decoder implements GuestLink.Budget {
     // With mUsers held: whether work the run may not take waited BACKGROUND_SWITCH_MILLIS, and the last turn for such
     // work was at least that long ago.
     private boolean aged(Scheduler.Job other, long now) {
-        return other != null && now - other.queuedAt >= BACKGROUND_SWITCH_MILLIS
+        return other != null && now - ((Request) other).mFirstQueuedAt >= BACKGROUND_SWITCH_MILLIS
                 && now - mLastBackgroundTurn >= BACKGROUND_SWITCH_MILLIS;
     }
 
@@ -1237,11 +1471,11 @@ final class Decoder implements GuestLink.Budget {
                 if (j.user == other.user && j.deadline > now) own.add(j);
             }
         }
-        own.sort((x, y) -> Long.compare(x.seq, y.seq));
-        long bound = own.get(Math.min(TURN_REQUESTS, own.size()) - 1).seq;
+        own.remove(other);
         mLastBackgroundTurn = now;
-        startRestart(other.user, SWITCH, "background work that waited " + (now - other.queuedAt) + " ms", now);
-        planTurn(false, other.user, Math.max(bound, other.seq));
+        startRestart(other.user, SWITCH, "background work that waited " + (now - ((Request) other).mFirstQueuedAt)
+                + " ms", now);
+        planTurn(other, own);
     }
 
     /**
@@ -1287,6 +1521,7 @@ final class Decoder implements GuestLink.Budget {
         mRestartKind = kind;
         if (kind == SWITCH || kind == SHARED || kind == EARLY) mSwitchStarted = now;
         mTurnPending = false; // a turn is planned with its restart, after this call
+        mTurnMembers.clear();
         if (kind == SWITCH || kind == SHARED) {
             Log.i(TAG_USERS, "switch from user " + mVmUser + " to user " + forUser + " for " + why
                     + (mVmUser == forUser ? ", the run took another user's image" : "") + ", " + mInVm + " in the VM");
@@ -1305,6 +1540,7 @@ final class Decoder implements GuestLink.Budget {
     private boolean bind(Request r, int generation, boolean up) {
         if (r.user == ANY_USER) return true; // no user's image: any VM start
         synchronized (mUsers) {
+            if (generation < mBoundGeneration) return false;
             if (mBoundGeneration != generation) {
                 if (mBoundGeneration >= 0 && mBoundUser != ANY_USER) {
                     Log.i(TAG_USERS, "VM start " + mBoundGeneration + " of user " + mBoundUser + " ended, "
@@ -1349,38 +1585,50 @@ final class Decoder implements GuestLink.Budget {
     }
 
     // A request a lane thread took is done: it no longer counts as in the VM.
+    // A request a lane thread took is done: it no longer counts as in the VM. The counts change first, and the lines
+    // logged after cannot keep them.
     private void done(Request r, long started) {
         synchronized (mUsers) {
+            boolean wasInVm = r.mInVm;
             mInFlight.remove(r);
-            if (r.user != ANY_USER) {
-                if (mBoundGeneration == mVm.generation()) mBoundRequests++;
-                mLastActivity = mClock.now();
-            }
-            if (!r.shared && r.user != ANY_USER && r.user == mBoundUser && mBoundGeneration == mVm.generation()
-                    && mSwitchStarted >= 0 && !mRestart && r.user == mVmUser && r.answer != null) {
-                Log.i(TAG_USERS, "VM start " + mBoundGeneration + " of user " + r.user + ": first answer "
-                        + (mClock.now() - mSwitchStarted) + " ms after the switch began");
-                mSwitchStarted = -1;
-            }
-            // One line per request, when it ends: not when the small lane sends it on to the big lane (bigLane),
-            // which is no answer to its caller. Total: from the first queue to the answer, both lanes.
-            if (sUserLog && r.user != ANY_USER && r.mInVm && !r.bigLane) {
-                Log.i(TAG_USERS, "request of user " + r.user + (r.shared ? " shared" : " per-user")
-                        + (r.mSentTo >= 0 ? " in VM start " + r.mSentTo
-                        : " not sent") + ", " + (r.userWaiting ? "urgent" : "background") + ", waited "
-                        + (started - r.queuedAt) + " ms, vm " + (mClock.now() - started) + " ms, status " + r.status
-                        + ", total " + (mClock.now() - r.mFirstQueuedAt) + " ms, run had users " + r.mRunBefore);
-            }
             if (r.mInVm) {
                 r.mInVm = false;
                 mInVm--;
                 if (!r.shared && r.user != ANY_USER) mInVmPerUser--;
             }
+            long now = mClock.now();
+            if (r.user != ANY_USER) {
+                if (mBoundGeneration == mVm.generation()) mBoundRequests++;
+                mLastActivity = now;
+            }
+            boolean firstAnswer = !r.shared && r.user != ANY_USER && r.user == mBoundUser
+                    && mBoundGeneration == mVm.generation() && mSwitchStarted >= 0 && !mRestart && r.user == mVmUser
+                    && r.answer != null;
+            long sinceSwitch = now - mSwitchStarted;
+            if (firstAnswer) mSwitchStarted = -1;
             if (!r.shared && r.user != ANY_USER && r.user == mVmUser) {
-                mLastUserWork = mClock.now();
+                mLastUserWork = now;
                 if (mRunServedAt < 0 && r.answer != null && !r.bigLane) mRunServedAt = mLastUserWork;
             }
             mUsers.notifyAll();
+            try {
+                if (firstAnswer) {
+                    Log.i(TAG_USERS, "VM start " + mBoundGeneration + " of user " + r.user + ": first answer "
+                            + sinceSwitch + " ms after the switch began");
+                }
+                // One line per request, when it ends: not when the small lane sends it on to the big lane
+                // (bigLane), which is no answer to its caller. Total: from the first queue to the answer, both
+                // lanes.
+                if (sUserLog && r.user != ANY_USER && wasInVm && !r.bigLane) {
+                    Log.i(TAG_USERS, "request of user " + r.user + (r.shared ? " shared" : " per-user")
+                            + (r.mSentTo >= 0 ? " in VM start " + r.mSentTo
+                            : " not sent") + ", " + (r.userWaiting ? "urgent" : "background") + ", waited "
+                            + (started - r.queuedAt) + " ms, vm " + (now - started) + " ms, status " + r.status
+                            + ", total " + (now - r.mFirstQueuedAt) + " ms, run had users " + r.mRunBefore);
+                }
+            } catch (Throwable t) {
+                // a log line is no reason to keep anything
+            }
         }
     }
 
@@ -1389,12 +1637,12 @@ final class Decoder implements GuestLink.Budget {
             case GuestLink.OP_PING: return link.ping(budget);
             case GuestLink.OP_PROBE: return link.probe(r.file, r.len, budget);
             case GuestLink.OP_THUMBNAIL:
-                return r.source != null ? link.call(r.op, r.a, r.b, r.source, budget)
-                                        : link.thumbnail(r.file, r.len, r.a, r.b, budget);
+                return r.source != null ? link.thumbnail(r.source, r.a, r.b, r.c, budget)
+                                        : link.thumbnail(r.file, r.len, r.a, r.b, r.c, budget);
             case GuestLink.OP_FRAMES: return link.frames(r.file, r.len, r.a, r.b, budget);
             case GuestLink.OP_REGION:
-                return r.source != null ? link.region(r.source, r.a, r.b, r.c, r.d, r.e, budget)
-                                        : link.region(r.file, r.len, r.a, r.b, r.c, r.d, r.e, budget);
+                return r.source != null ? link.region(r.source, r.a, r.b, r.c, r.d, r.e & 0xffff, r.e >>> 16, budget)
+                                        : link.region(r.file, r.len, r.a, r.b, r.c, r.d, r.e & 0xffff, r.e >>> 16, budget);
             case GuestLink.OP_HOOK:
                 // Test builds: a hook with input (the leak scan) gets its bytes, as a decode does.
                 return r.file != null && r.len > 0 ? link.hook(r.a, r.file, r.len, budget) : link.hook(r.a, budget);

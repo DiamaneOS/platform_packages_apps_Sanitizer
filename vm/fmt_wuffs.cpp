@@ -166,7 +166,9 @@ bool decode_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
     if (pal.len != 1024) return false;
     Rows rows = {pixels.p + WUFFS_BASE__PIXEL_FORMAT__INDEXED__PALETTE_BYTE_LENGTH, w, w, h, pal.ptr, false, std::min(r.min_incl_x, w), std::min(r.min_incl_y, h),
                  std::min(r.max_excl_x, w), std::min(r.max_excl_y, h)};
-    return emit(rows, maxW, maxH, sink);
+    const bool done = emit(rows, maxW, maxH, sink);
+    if (done && !ok(st)) gOutcome.sourceError = 2;
+    return done;
 }
 
 // An animated GIF frame by frame (kOpFrames). Each frame is decoded onto the whole canvas, blended over it unless
@@ -298,7 +300,9 @@ bool decode_bmp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
                                           wuffs_base__make_slice_u8(work.p, wb.max_incl), nullptr);
     if (!frame_done(st)) return false;
     Rows rows = {pixels.p, static_cast<size_t>(w) * 4, w, h, nullptr, false, 0, 0, w, h};
-    return emit(rows, maxW, maxH, sink);
+    const bool done = emit(rows, maxW, maxH, sink);
+    if (done && !ok(st)) gOutcome.sourceError = 2;
+    return done;
 }
 
 bool decode_wbmp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink, bool headerOnly,
@@ -329,7 +333,9 @@ bool decode_wbmp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
                                                              wuffs_base__make_slice_u8(nullptr, 0), nullptr);
     if (!frame_done(st)) return false;
     Rows rows = {pixels.p, w, w, h, nullptr, true, 0, 0, w, h};
-    return emit(rows, maxW, maxH, sink);
+    const bool done = emit(rows, maxW, maxH, sink);
+    if (done && !ok(st)) gOutcome.sourceError = 2;
+    return done;
 }
 
 }  // namespace decoder

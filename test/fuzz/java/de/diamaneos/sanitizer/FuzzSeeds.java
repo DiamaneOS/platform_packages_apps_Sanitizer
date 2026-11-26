@@ -160,20 +160,30 @@ public final class FuzzSeeds {
         byte[] big = new byte[3 * 4 * 4 * 4 + GuestLink.GAIN_BLOCK_BYTES];
         v.add(new Seed("guestlink", "finding-skipped-gain-payload", box(new B().u8(1 | 2 << 3).u16(0), thumb, 8, 8)
                 .bytes(reply(0, GuestLink.FORMAT_JPEG, 4, 4, 0, big, 0, 0)).get(), 0));
-        // BIG_LANE only from the small lane's link (mode 3 << 6), also in a trailer after pixels the budget refused.
+        // BIG_LANE only from the small lane's link (mode 3 << 6, two calls), also in a trailer after pixels the budget
+        // refused. Each keeps the link: the second call on it is answered OK.
         int smallLane = 3 << 6;
-        v.add(new Seed("guestlink", "seed-small-lane-big-lane", box(new B().u8(1 | 1 << 3 | smallLane).u16(0xffff),
-                thumb, 8, 8).bytes(reply(GuestLink.BIG_LANE, 0, 0, 0, 0, new byte[0], 0, GuestLink.BIG_LANE)).get(), 0));
-        v.add(new Seed("guestlink", "seed-small-lane-refused-big-lane", box(new B().u8(1 | 2 << 3 | smallLane).u16(0),
-                thumb, 8, 8).bytes(reply(0, GuestLink.FORMAT_JPEG, 4, 4, 0, pixels(16, 255), 0, GuestLink.BIG_LANE))
-                .get(), 0));
-        // The small lane's replies are at most a megapixel: a larger one breaks the link, granted budget or not.
-        v.add(new Seed("guestlink", "finding-small-lane-over-a-megapixel", box(new B().u8(1 | 1 << 3 | smallLane)
-                .u16(0xffff), thumb, 2048, 2048).bytes(reply(0, GuestLink.FORMAT_JPEG, 1025, 1024, 0,
-                pixels(1025 * 1024, 255), 0, 0)).get(), 0));
-        v.add(new Seed("guestlink", "finding-small-lane-refused-over-a-megapixel", box(new B().u8(1 | 2 << 3
-                | smallLane).u16(0), thumb, 2048, 2048).bytes(reply(0, GuestLink.FORMAT_JPEG, 1025, 1024, 0,
-                pixels(1025 * 1024, 255), 0, 0)).get(), 0));
+        v.add(new Seed("guestlink", "seed-small-lane-large-probe", box(box(new B().u8(1 | 1 << 3 | smallLane)
+                .u16(0xffff), probe, 1, 1), probe, 1, 1)
+                .bytes(reply(0, GuestLink.FORMAT_JPEG, 4032, 3024, 0, new byte[0], 0, 0))
+                .bytes(reply(0, GuestLink.FORMAT_JPEG, 4032, 3024, 0, new byte[0], 0, 0)).get(), 2));
+        byte[] then = reply(0, GuestLink.FORMAT_JPEG, 4, 4, 0, pixels(16, 255), 0, 0);
+        v.add(new Seed("guestlink", "seed-small-lane-big-lane", box(box(new B().u8(1 | 1 << 3 | smallLane)
+                .u16(0xffff), thumb, 8, 8), thumb, 8, 8)
+                .bytes(reply(GuestLink.BIG_LANE, 0, 0, 0, 0, new byte[0], 0, GuestLink.BIG_LANE)).bytes(then).get(), 1));
+        // Policy 4: the first reply's pixels refused (16 bytes asked), the second's granted.
+        v.add(new Seed("guestlink", "seed-small-lane-refused-big-lane", box(box(new B().u8(1 | 4 << 3 | smallLane)
+                .u16(0), thumb, 8, 8), thumb, 8, 8)
+                .bytes(reply(0, GuestLink.FORMAT_JPEG, 4, 4, 0, pixels(16, 255), 0, GuestLink.BIG_LANE)).bytes(then)
+                .get(), 1));
+        // The small lane's replies are at most a megapixel: a larger one breaks the link, granted budget or not, and
+        // the second call is not answered.
+        v.add(new Seed("guestlink", "finding-small-lane-over-a-megapixel", box(box(new B().u8(1 | 1 << 3 | smallLane)
+                .u16(0xffff), thumb, 2048, 2048), thumb, 8, 8).bytes(reply(0, GuestLink.FORMAT_JPEG, 1025, 1024, 0,
+                pixels(1025 * 1024, 255), 0, 0)).bytes(then).get(), 0));
+        v.add(new Seed("guestlink", "finding-small-lane-refused-over-a-megapixel", box(box(new B().u8(1 | 2 << 3
+                | smallLane).u16(0), thumb, 2048, 2048), thumb, 8, 8).bytes(reply(0, GuestLink.FORMAT_JPEG, 1025,
+                1024, 0, pixels(1025 * 1024, 255), 0, 0)).bytes(then).get(), 0));
         v.add(new Seed("guestlink", "finding-refused-big-lane-trailer", box(new B().u8(1 | 2 << 3).u16(0), thumb, 8, 8)
                 .bytes(reply(0, GuestLink.FORMAT_JPEG, 4, 4, 0, pixels(16, 255), 0, GuestLink.BIG_LANE)).get(), 0));
         // A session: probe and thumbnail on one link.
