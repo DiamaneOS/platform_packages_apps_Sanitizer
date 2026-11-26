@@ -25,6 +25,8 @@ import android.os.SystemClock;
 import android.os.UserHandle;
 import android.util.Log;
 
+import de.diamaneos.sanitizer.decode.AppImageFiles;
+import de.diamaneos.sanitizer.decode.AppImagesRequest;
 import de.diamaneos.sanitizer.decode.DecodeChecks;
 import de.diamaneos.sanitizer.decode.DecodeRequest;
 import de.diamaneos.sanitizer.decode.Frames;
@@ -102,11 +104,26 @@ public final class DecodeService extends Service {
     public void onCreate() {
         mProvider = (DecoderProvider) getApplication();
         mDecoder = mProvider.decoder();
+        mAppImages = new AppImagesClient(this);
     }
+
+    // The clean icon cache's warm-up list, resolved in an isolated process (AppImagesService).
+    private AppImagesClient mAppImages;
 
     @Override
     public IBinder onBind(Intent intent) {
         return mBinder;
+    }
+
+    // True for the frameworks client tests on a debuggable build (Callers.CLIENT_TESTS), never on a user build.
+    private boolean clientTests(int uid) {
+        if (!DebugBuild.debuggable()) return false;
+        final String[] packages = getPackageManager().getPackagesForUid(uid);
+        if (packages == null) return false;
+        for (String p : packages) {
+            if (Callers.CLIENT_TESTS.equals(p)) return true;
+        }
+        return false;
     }
 
     private void checkCaller() {
@@ -361,6 +378,22 @@ public final class DecodeService extends Service {
                 Held h = mHandles.get(handle);
                 if (h != null && h.uid == Binder.getCallingUid()) drop(handle, h);
                 expire();
+            }
+        }
+
+        @Override
+        public AppImageFiles listAppImageFiles(AppImagesRequest request) {
+            // The clean icon cache's warm-up: the system server only (and the client tests on debuggable builds).
+            checkCaller();
+            final int uid = Binder.getCallingUid();
+            if (UserHandle.getAppId(uid) != Process.SYSTEM_UID && !clientTests(uid)) {
+                throw new SecurityException("app images are for the system server only");
+            }
+            final long identity = Binder.clearCallingIdentity();
+            try {
+                return mAppImages.list(request);
+            } finally {
+                Binder.restoreCallingIdentity(identity);
             }
         }
 

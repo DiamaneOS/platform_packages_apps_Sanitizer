@@ -237,7 +237,17 @@ genrule {
 
 android_app {
     name: "DiamaneOSSanitizer",
-    srcs: ["java/**/*.java"],
+    srcs: [
+        "java/**/*.java",
+        // The isolated resolver's own interface (the clean icon cache), not part of the API.
+        "aidl-internal/**/*.aidl",
+    ],
+    aidl: {
+        local_include_dirs: [
+            "aidl",
+            "aidl-internal",
+        ],
+    },
     resource_dirs: ["res"],
     static_libs: ["de.diamaneos.sanitizer.decode-client"],
     sdk_version: "system_current",
@@ -268,8 +278,15 @@ android_app {
     manifest: "test/AndroidManifest.xml",
     srcs: [
         "java/**/*.java",
+        "aidl-internal/**/*.aidl",
         "test/java/**/*.java",
     ],
+    aidl: {
+        local_include_dirs: [
+            "aidl",
+            "aidl-internal",
+        ],
+    },
     resource_dirs: ["res"],
     static_libs: ["de.diamaneos.sanitizer.decode-client"],
     sdk_version: "system_current",
