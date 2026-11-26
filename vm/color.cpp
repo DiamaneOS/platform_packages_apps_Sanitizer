@@ -78,6 +78,7 @@ bool wider_than_srgb(const skcms_ICCProfile* src) {
 
 // Sets up the conversion from src, which must point into memory that lives as long as the worker.
 void use_profile(const skcms_ICCProfile& src) {
+    gXform.active = false;  // a later profile of the same file (an ICC after a default) replaces the earlier one
     if (skcms_ApproximatelyEqualProfiles(&src, skcms_sRGB_profile())) {
         gColorSpace = kColorSrgb;
         return;
@@ -140,6 +141,21 @@ void color_from_cicp(uint32_t primaries, uint32_t transfer) {
         default:  // BT.709 / sRGB (1), unspecified (2) and the rest: sRGB, as before
             return;
     }
+    skcms_SetXYZD50(&p, &m);
+    use_profile(p);
+}
+
+void color_adobe_rgb() {
+    // SkNamedTransferFn::k2Dot2 and SkNamedGamut::kAdobeRGB, the profile SkRawCodec gives a raw file's preview.
+    skcms_ICCProfile p;
+    skcms_Init(&p);
+    const skcms_TransferFunction k2Dot2 = {2.2f, 1, 0, 0, 0, 0, 0};
+    skcms_SetTransferFunction(&p, &k2Dot2);
+    const skcms_Matrix3x3 m = {{
+            {0.60974f, 0.20528f, 0.14919f},
+            {0.31111f, 0.62567f, 0.06322f},
+            {0.01947f, 0.06087f, 0.74457f},
+    }};
     skcms_SetXYZD50(&p, &m);
     use_profile(p);
 }

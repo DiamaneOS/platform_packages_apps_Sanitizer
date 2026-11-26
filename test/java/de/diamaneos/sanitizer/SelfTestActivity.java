@@ -56,7 +56,8 @@ import de.diamaneos.sanitizer.decode.Thumbnail;
  * Test builds only. Runs the decode service's checks and logs one line per check under the tag DecoderSelfTest, then
  * "DONE pass=N fail=M". Modes (intent extra "mode"): "host" runs only the checks without a VM (the hostile guest stub
  * and the scheduler), "all" adds the VM checks (memory sizes, timings, the lockdown hooks, failing closed) and the
- * same service through binder, resolved by its action like MediaProvider binds it.
+ * same service through binder, resolved by its action like MediaProvider binds it. "prepare" only makes the images
+ * folder below and logs "READY" and its path.
  *
  * <p>The VM's kernel and initramfs (signed with the test key that test builds' pvmfw trusts) are pushed to
  * /data/local/tmp/decoder-vm/, whose label the VM manager accepts, and the test images to this app's external files
@@ -71,6 +72,15 @@ public class SelfTestActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         String mode = getIntent().getStringExtra("mode");
+        if ("prepare".equals(mode)) {
+            // This app makes its own external files folder (the system gives it to the app's uid), so the test images
+            // pushed into it afterwards are the app's to read. A folder made from adb belongs to adb's user.
+            File images = new File(getExternalFilesDir(null), "images");
+            log((images.isDirectory() || images.mkdirs()) && images.canRead() ? "READY " + images
+                    : "NOT READY " + images);
+            finish();
+            return;
+        }
         new Thread(() -> {
             try {
                 hostChecks();
@@ -411,7 +421,8 @@ public class SelfTestActivity extends Activity {
             return;
         }
         java.util.Arrays.sort(files);
-        for (long mib : new long[] {96, 128, 160, 288}) {
+        boolean checked = false;
+        for (long mib : new long[] {TEST_VM_MIB}) {
             GuestVm vm = new GuestVm(this, new File(source, "kernel"), new File(source, "initrd.img"),
                     mib << 20, true);
             Decoder d = new Decoder(vm);
@@ -458,18 +469,36 @@ public class SelfTestActivity extends Activity {
                     fail("vm " + mib + " MiB cache " + f.getName(), cms + " ms");
                 }
             }
-            if (mib == 160) lockdownChecks(d);
-            if (mib == 160) leakChecks(d, images);
-            if (mib == 160) failClosedChecks(vm, d, read(files[0]), source);
+            securityChecks(vm, d, images, files, source);
+            checked = true;
             vm.stop();
         }
+        // The lockdown, leak and fail-closed checks never pass unchecked: without a test VM they fail.
+        if (!checked) {
+            fail("lockdown, leak and fail-closed checks", "not run: the test VM did not start");
+        }
         binderChecks(images);
+    }
+
+    /**
+     * The test VM's size: 68 MiB (17408 pages) is the most the hypervisor never refuses for scattered memory (with the
+     * firmware region and the bounce buffers at most 20000 pieces), and the least the VM program serves at. One test VM
+     * at a time, next to the decode service's VM and a card's: never more than the hypervisor's three.
+     */
+    private static final long TEST_VM_MIB = 68;
+
+    private void securityChecks(GuestVm vm, Decoder d, File images, File[] files, File source) throws Exception {
+        lockdownChecks(d);
+        leakChecks(d, images);
+        failClosedChecks(vm, d, read(files[0]), source);
     }
 
     // --- Through the real binder service, as MediaProvider calls it ----------------------------------------------
 
     private IDecodeService bind() throws Exception {
-        Intent intent = new Intent("de.diamaneos.sanitizer.action.DECODE").setPackage(getPackageName());
+        // The real decode service (its VM from the pool), not a copy in this app: a test VM of the service's size
+        // here would need memory the phone may not have in one piece.
+        Intent intent = new Intent("de.diamaneos.sanitizer.action.DECODE").setPackage(SERVICE_PACKAGE);
         List<ResolveInfo> found = getPackageManager().queryIntentServices(intent, 0);
         if (found.size() == 1) {
             pass("binder action resolves", found.get(0).serviceInfo.name);
@@ -501,6 +530,8 @@ public class SelfTestActivity extends Activity {
         r.mimeTypeHint = "image/jpeg";
         return r;
     }
+
+    private static final String SERVICE_PACKAGE = "de.diamaneos.sanitizer";
 
     private void binderChecks(File images) throws Exception {
         IDecodeService s = bind();
@@ -773,20 +804,35 @@ public class SelfTestActivity extends Activity {
         byte[] seed = read(new File(images, "exif-seed.jpg"));
         String marker = "LK" + Long.toHexString(System.nanoTime() & 0xffffffffffL);
         marker = (marker + "0000000000").substring(0, 12); // the length of "Holiday shot"
-        byte[] withMarker = replace(seed, "Holiday shot".getBytes(), marker.getBytes());
+        // Above the small lane's limit, so the metadata is read in the big lane, where the scan runs too (hooks always
+        // go there): the next worker of the same lane looks for it.
+        byte[] withMarker = java.util.Arrays.copyOf(replace(seed, "Holiday shot".getBytes(), marker.getBytes()),
+                GuestLink.SMALL_INPUT_BYTES + 4096);
         Decoder.Request meta = call(d, GuestLink.OP_METADATA, 0, 0, withMarker, 20000);
         Decoder.Request scan = hookCall(d, 6, marker.getBytes());
-        Decoder.Request control = hookCall(d, 6, "DSR2".getBytes());
-        boolean ok = meta.status == GuestLink.OK && marker.equals(meta.answer.meta.description)
-                && scan.status == GuestLink.OK && scan.answer.pixels[0] == 0 && control.status == GuestLink.OK
-                && control.answer.pixels[0] == 1;
+        // The control: a text of the VM program itself, so in every worker's memory on any build. The reply magic is
+        // no control: the phone VM's workers did not hold it before their reply, the build machine's did.
+        Decoder.Request control = hookCall(d, 6, "/proc/self/maps".getBytes());
+        boolean ok = meta.status == GuestLink.OK && meta.answer != null && meta.answer.meta != null
+                && marker.equals(meta.answer.meta.description) && scan.status == GuestLink.OK
+                && scan.answer.pixels[0] == 0 && control.status == GuestLink.OK && control.answer.pixels[0] == 1;
         if (ok) {
-            pass("no leak between requests", "marker not found in the next worker, the control found");
+            pass("no leak between requests", "marker not found in the next worker (" + (scan.answer.pixels[1] & 0xff)
+                    + " regions scanned), the control found");
         } else {
-            fail("no leak between requests", "meta " + meta.status + " scan " + scan.status
-                    + (scan.answer != null && scan.answer.pixels != null ? " found " + scan.answer.pixels[0] : "")
-                    + " control " + control.status);
+            // found: 0 none, 1 the marker reached the next worker, 2 the scan could not run (detail and stage say why:
+            // stage 2 no bytes sent, 4 maps not opened, 5 maps not read, detail the errno).
+            fail("no leak between requests", "meta " + meta.status + " marker sent "
+                    + (meta.answer != null && meta.answer.meta != null && marker.equals(meta.answer.meta.description))
+                    + ", scan " + scan.status + scanned(scan) + ", control " + control.status + scanned(control));
         }
+    }
+
+    private static String scanned(Decoder.Request r) {
+        return r.answer != null && r.answer.pixels != null && r.answer.pixels.length >= 3
+                ? " found " + r.answer.pixels[0] + " detail " + (r.answer.pixels[1] & 0xff) + " stage "
+                        + (r.answer.pixels[2] & 0xff)
+                : " no reply";
     }
 
     private Decoder.Request hookCall(Decoder d, int hook, byte[] input) {

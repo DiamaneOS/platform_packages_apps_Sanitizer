@@ -583,7 +583,10 @@ public final class HostChecks {
 
     // Which files the service may stream: only those whose own device the mount table names as local, every mount
     // of it local. Unknown devices, FUSE, vfat and mixed devices are not streamed.
-    /** Who may call: on a user build exactly the production callers, the client tests on a debuggable build only. */
+    /**
+     * Who may call: on a user build exactly the production callers, the client tests and the self-test on a
+     * debuggable build only.
+     */
     static void callerChecks() {
         String[] user = Callers.allowed(false);
         check("callers: a user build has exactly the production callers",
@@ -591,9 +594,9 @@ public final class HostChecks {
                         "com.android.launcher3"}),
                 java.util.Arrays.toString(user));
         String[] debug = Callers.allowed(true);
-        check("callers: a debuggable build adds the client tests and nothing else",
+        check("callers: a debuggable build adds the client tests and the self-test and nothing else",
                 java.util.Arrays.equals(debug, new String[] {"com.android.providers.media.module", "com.android.systemui",
-                        "com.android.launcher3", "de.diamaneos.decode.client.tests"}),
+                        "com.android.launcher3", "de.diamaneos.decode.client.tests", "de.diamaneos.sanitizer.test"}),
                 java.util.Arrays.toString(debug));
         user[0] = "changed";
         check("callers: the list handed out is a copy", Callers.allowed(false)[0].equals("com.android.providers.media.module")
@@ -786,6 +789,22 @@ public final class HostChecks {
         } else {
             fail("scheduler", "accepted " + accepted + " other " + otherIn + " urgent " + urgentIn + " drained "
                     + drained + " total " + total);
+        }
+    }
+
+    // The raw camera files a probe reads whole (DecodeService.read): the VM program's raw formats, nothing else.
+    static void rawCameraChecks() {
+        String[] raw = {"II*\0\10\0\0\0", "MM\0*\0\0\0\10", "IIRO\10\0\0\0", "IIU\0\10\0\0\0",
+                "FUJIFILMCCD-RAW 0201"};
+        String[] other = {"\377\330\377\340\0\20JF", "\211PNG\r\n\32\n", "II*\0", "FUJIFILMCCD-RA",
+                "MM\0\52"};
+        for (String r : raw) {
+            byte[] b = r.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            check("raw camera file: " + r.substring(0, 4).replace('\0', '0'), GuestLink.rawCamera(b, b.length), "");
+        }
+        for (String o : other) {
+            byte[] b = o.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            check("not a raw camera file: " + b.length + " bytes", !GuestLink.rawCamera(b, b.length), "");
         }
     }
 
@@ -1209,6 +1228,32 @@ public final class HostChecks {
         check("decoder: 32 MiB in, 32 MiB out on one lane", big.status == GuestLink.OK && d.held() == 0,
                 "status " + big.status + ", held " + d.held());
 
+        // A hook with input (the self-test's leak scan) sends its bytes to the VM, as a decode does. It was sent
+        // without them once, and the scan in the phone VM could not run ("found 2").
+        vm = new FakeVm();
+        java.io.ByteArrayOutputStream hookSent = new java.io.ByteArrayOutputStream();
+        vm.always = new GuestLink.Channel() {
+            private final FakeChannel mReply = new FakeChannel(thumbOk(1, 1));
+
+            @Override public int read(byte[] b, int off, int len, long deadline) {
+                return mReply.read(b, off, len, deadline);
+            }
+
+            @Override public void write(byte[] b, int off, int len, long deadline) {
+                hookSent.write(b, off, len);
+            }
+
+            @Override public void close() {}
+        };
+        d = new Decoder(vm, c);
+        byte[] marker = "LKscanmarker".getBytes();
+        Decoder.Request hookRun = d.run(new Decoder.Request(GuestLink.OP_HOOK, 6, 0, marker, marker.length, 0,
+                "selftest", true, FAR));
+        byte[] sentBytes = hookSent.toByteArray();
+        check("decoder: a hook sends its input", hookRun.status == GuestLink.OK
+                && new String(sentBytes, java.nio.charset.StandardCharsets.ISO_8859_1).contains("LKscanmarker"),
+                "status " + hookRun.status + ", " + sentBytes.length + " bytes sent");
+
         // Fairness: busy lanes leave room for the next, and a lane gets at most half of what the others leave.
         d = new Decoder(new FakeVm(), c);
         boolean h1 = d.reserve("h1", Decoder.MAX_LANE_BYTES);
@@ -1481,7 +1526,9 @@ public final class HostChecks {
                 && java.util.Arrays.equals(px.pixels, rgba);
         GuestLink.Answer scanMeta = link.hook(6, marker.getBytes(), marker.length(), now() + 30000);
         GuestLink.Answer scanPixels = link.hook(6, rgba, rgba.length, now() + 30000);
-        byte[] dsr = "DSR4".getBytes();
+        // A text of the VM program itself, in every worker's memory (the phone VM's workers did not hold the reply
+        // magic before their reply).
+        byte[] dsr = "/proc/self/maps".getBytes();
         GuestLink.Answer control = link.hook(6, dsr, dsr.length, now() + 30000);
         if (sent && scanMeta.status == 0 && scanMeta.pixels[0] == 0 && scanPixels.status == 0
                 && scanPixels.pixels[0] == 0 && control.status == 0 && control.pixels[0] == 1) {
@@ -1493,6 +1540,8 @@ public final class HostChecks {
                     + (scanPixels.pixels != null ? scanPixels.pixels[0] : -1) + " control " + show(control));
         }
         formatChecks(link, images);
+        regionChecks(link, images);
+        mirrorChecks(link, images);
         link.close();
         // The broker serves the next connection.
         GuestLink again = new GuestLink(new UnixChannel(socket));
@@ -1500,6 +1549,196 @@ public final class HostChecks {
         if (p2.status == 0) pass("broker second connection", ""); else fail("broker second connection", show(p2));
         again.close();
         smallLaneChecks(socket + ".small", images);
+    }
+
+    /**
+     * Regions (OP_REGION) against Java's own decoders (ImageIO, which never turns by EXIF, as Android's region decoder):
+     * the size Android's region decoder gives, and its pixels from ImageIO's whole image (androidReference), compared
+     * by the mean difference of every channel (JPEG decoders round differently, and the DCT's scaling is taken as the
+     * mean of its blocks, so a few levels for JPEG, none for PNG). Tile times of a 50 MP photo, and a region outside
+     * the image refused.
+     */
+    static void regionChecks(GuestLink link, java.io.File images) throws Exception {
+        String[][] cases = {
+            {"photo12.jpg", "1000", "800", "512", "384", "1", "4"},
+            {"photo12.jpg", "0", "0", "1600", "1200", "2", "6"},
+            {"photo12.jpg", "301", "203", "2048", "1536", "4", "6"},
+            {"photo12.jpg", "3", "5", "800", "600", "2", "4"},
+            {"photo12-rot90.jpg", "10", "10", "100", "80", "1", "4"},
+            {"photo12p.jpg", "700", "500", "640", "480", "1", "4"},
+            {"photo12.jpg", "1801", "1201", "599", "399", "2", "4"},
+            {"photo12.jpg", "7", "9", "333", "251", "3", "4"},
+            {"photo12.jpg", "40", "60", "961", "641", "6", "4"},
+            {"test-rgba.png", "16", "32", "100", "64", "1", "1"},
+            {"interlaced.png", "33", "17", "200", "150", "2", "1"},
+            {"interlaced.png", "3", "5", "101", "77", "3", "1"},
+            {"png8mp.png", "500", "500", "700", "300", "1", "1"},
+            {"png8mp.png", "501", "301", "699", "299", "4", "1"},
+        };
+        for (String[] c : cases) {
+            byte[] f = file(images, c[0]);
+            int left = Integer.parseInt(c[1]), top = Integer.parseInt(c[2]);
+            int width = Integer.parseInt(c[3]), height = Integer.parseInt(c[4]), sample = Integer.parseInt(c[5]);
+            double tolerance = Double.parseDouble(c[6]);
+            String what = "broker region " + c[0] + " " + left + "," + top + " " + width + "x" + height + " /" + sample;
+            long t = now();
+            GuestLink.Answer a = link.region(f, f.length, left, top, width, height, sample, now() + 45000);
+            long ms = now() - t;
+            java.awt.image.BufferedImage whole = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(f));
+            if (whole == null) {
+                fail(what, "no reference decoder for " + c[0]);
+                continue;
+            }
+            int[] size = new int[2];
+            int[] want = androidReference(whole, c[0].endsWith(".jpg"), left, top, width, height, sample, size);
+            int ow = size[0], oh = size[1];
+            if (a.status != GuestLink.OK || a.extra != 0 || a.width != ow || a.height != oh
+                    || a.pixels == null || a.pixels.length != ow * oh * 4) {
+                fail(what, show(a) + ", Android's size " + ow + "x" + oh + ", " + ms + " ms");
+                continue;
+            }
+            double diff = meanDiff(a.pixels, want);
+            if (diff <= tolerance) pass(what, "mean difference " + String.format("%.2f", diff) + ", " + ms + " ms");
+            else fail(what, "mean difference " + String.format("%.2f", diff) + " above " + tolerance);
+        }
+        // Tiles of a 50 MP photo at full detail, as a cropper pans: each answered within its time.
+        byte[] big = file(images, "photo50.jpg");
+        long worst = 0, total = 0;
+        int tiles = 0;
+        boolean ok = true;
+        for (int y = 0; y < 3; y++) {
+            for (int x = 0; x < 3; x++) {
+                long t = now();
+                GuestLink.Answer a = link.region(big, big.length, 1000 + x * 2000, 1000 + y * 1500, 512, 512, 1,
+                        now() + 45000);
+                long ms = now() - t;
+                ok &= a.status == GuestLink.OK && a.width == 512 && a.height == 512;
+                worst = Math.max(worst, ms);
+                total += ms;
+                tiles++;
+            }
+        }
+        if (ok) pass("broker region tiles of photo50.jpg", tiles + " tiles of 512x512, mean " + total / tiles
+                + " ms, worst " + worst + " ms");
+        else fail("broker region tiles of photo50.jpg", tiles + " tiles");
+        byte[] png = file(images, "test-rgba.png");
+        GuestLink.Answer outside = link.region(png, png.length, 60000, 0, 10, 10, 1, now() + 30000);
+        if (outside.status == GuestLink.INVALID) pass("broker region outside the image", "");
+        else fail("broker region outside the image", show(outside));
+    }
+
+    /**
+     * EXIF orientations of photo12.jpg: a thumbnail reports the rotation (ExifInterface's) and whether its pixels were
+     * mirrored, mirrored pixels are the stored ones left to right, and a region is never turned or mirrored.
+     */
+    static void mirrorChecks(GuestLink link, java.io.File images) throws Exception {
+        byte[] photo = file(images, "photo12.jpg");
+        int[][] cases = {{1, 0, 0}, {2, 0, 1}, {3, 180, 0}, {4, 180, 1}, {5, 270, 1}, {6, 90, 0}, {7, 90, 1}, {8, 270, 0}};
+        GuestLink.Answer plain = link.thumbnail(photo, photo.length, 256, 256, now() + 45000);
+        for (int[] c : cases) {
+            byte[] f = withOrientation(photo, c[0]);
+            String what = "broker thumbnail orientation " + c[0];
+            GuestLink.Answer a = link.thumbnail(f, f.length, 256, 256, now() + 45000);
+            if (a.status != GuestLink.OK || a.extra != c[1] || a.mirrored != (c[2] == 1)) {
+                fail(what, show(a) + " mirrored " + a.mirrored);
+                continue;
+            }
+            if (c[0] == 2) {
+                // Left to right: each row of the plain thumbnail backwards.
+                boolean same = plain.status == GuestLink.OK && plain.width == a.width && plain.height == a.height;
+                long diff = 0;
+                for (int y = 0; same && y < a.height; y++) {
+                    for (int x = 0; x < a.width; x++) {
+                        for (int ch = 0; ch < 4; ch++) {
+                            diff += Math.abs((a.pixels[(y * a.width + x) * 4 + ch] & 0xff)
+                                    - (plain.pixels[(y * a.width + a.width - 1 - x) * 4 + ch] & 0xff));
+                        }
+                    }
+                }
+                double mean = same ? (double) diff / (a.width * a.height * 4) : -1;
+                if (!same || mean > 1) {
+                    fail(what, "not the plain thumbnail mirrored: mean difference " + mean);
+                    continue;
+                }
+            }
+            pass(what, "rotation " + a.extra + (a.mirrored ? ", mirrored" : ""));
+        }
+        byte[] mirrored = withOrientation(photo, 5);
+        GuestLink.Answer r = link.region(mirrored, mirrored.length, 0, 0, 512, 256, 2, now() + 45000);
+        if (r.status == GuestLink.OK && r.extra == 0 && !r.mirrored && r.width == 256 && r.height == 128) {
+            pass("broker region of a mirrored file as stored", "");
+        } else {
+            fail("broker region of a mirrored file as stored", show(r));
+        }
+    }
+
+    // A JPEG with an EXIF segment holding only its orientation, put right after the start of image.
+    static byte[] withOrientation(byte[] jpeg, int orientation) {
+        byte[] exif = {
+            (byte) 0xff, (byte) 0xe1, 0, 0x22, 'E', 'x', 'i', 'f', 0, 0,
+            'M', 'M', 0, 0x2a, 0, 0, 0, 8,
+            0, 1,
+            0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, (byte) orientation, 0, 0,
+            0, 0, 0, 0,
+        };
+        byte[] out = new byte[jpeg.length + exif.length];
+        System.arraycopy(jpeg, 0, out, 0, 2);
+        System.arraycopy(exif, 0, out, 2, exif.length);
+        System.arraycopy(jpeg, 2, out, 2 + exif.length, jpeg.length - 2);
+        return out;
+    }
+
+    // Android's region (skia::BitmapRegionDecoder over SkSampledCodec) of whole, premultiplied RGBA, and its size in
+    // size[0] and size[1]: a JPEG scaled by its DCT by the factor Skia picks for the sample size (here the mean of each
+    // block of the full image), then every step-th pixel from the middle of each step. A whole image keeps the scaled
+    // image's size sampled, a part is rounded down.
+    static int[] androidReference(java.awt.image.BufferedImage whole, boolean jpeg, int left, int top, int width,
+            int height, int sample, int[] size) {
+        int fw = whole.getWidth(), fh = whole.getHeight();
+        int n = !jpeg ? 1 : sample == 2 || sample == 4 || sample == 8 ? sample : sample % 8 == 0 ? 8
+                : sample % 4 == 0 ? 4 : sample % 2 == 0 ? 2 : 1;
+        int nw = (fw + n - 1) / n, nh = (fh + n - 1) / n;
+        boolean all = left == 0 && top == 0 && width == fw && height == fh;
+        int sx = all ? 0 : left / n, sy = all ? 0 : top / n;
+        int sw = all ? nw : sampled(width, n), sh = all ? nh : sampled(height, n);
+        int ow = all ? sampled(nw, sample / n) : sampled(width, sample);
+        int oh = all ? sampled(nh, sample / n) : sampled(height, sample);
+        int stepX = sw / ow, stepY = sh / oh;
+        size[0] = ow;
+        size[1] = oh;
+        int[] out = new int[ow * oh * 4];
+        for (int oy = 0; oy < oh; oy++) {
+            int ny = sy + stepY / 2 + oy * stepY;
+            for (int ox = 0; ox < ow; ox++) {
+                int nx = sx + stepX / 2 + ox * stepX;
+                double[] sum = new double[4];
+                int count = 0;
+                for (int y = ny * n; y < Math.min(fh, (ny + 1) * n); y++) {
+                    for (int x = nx * n; x < Math.min(fw, (nx + 1) * n); x++) {
+                        int argb = whole.getRGB(x, y);
+                        int al = argb >>> 24;
+                        sum[0] += ((argb >> 16) & 0xff) * al / 255.0;
+                        sum[1] += ((argb >> 8) & 0xff) * al / 255.0;
+                        sum[2] += (argb & 0xff) * al / 255.0;
+                        sum[3] += al;
+                        count++;
+                    }
+                }
+                for (int ch = 0; ch < 4; ch++) out[(oy * ow + ox) * 4 + ch] = (int) Math.round(sum[ch] / count);
+            }
+        }
+        return out;
+    }
+
+    // SkCodecPriv::GetSampledDimension: rounded down, at least 1.
+    static int sampled(int n, int sample) {
+        return sample > n ? 1 : n / sample;
+    }
+
+    static double meanDiff(byte[] pixels, int[] reference) {
+        double total = 0;
+        for (int i = 0; i < pixels.length; i++) total += Math.abs((pixels[i] & 0xff) - reference[i]);
+        return total / pixels.length;
     }
 
     /**
@@ -1587,7 +1826,10 @@ public final class HostChecks {
         GuestLink.Answer a;
         int opCode;
         if (op.equals("probe")) {
-            a = link.probe(f, Math.min(f.length, 1 << 20), now() + 45000);
+            // As the service sends it: the first MiB, a raw camera file whole (up to the buffered cap).
+            int len = f.length > 1 << 20 && GuestLink.rawCamera(f, f.length)
+                    ? Math.min(f.length, GuestLink.MAX_BUFFERED_BYTES) : Math.min(f.length, 1 << 20);
+            a = link.probe(f, len, now() + 45000);
             opCode = GuestLink.OP_PROBE;
         } else if (op.equals("frames")) {
             a = link.frames(f, f.length, bw, bh, now() + 45000);
@@ -1698,6 +1940,7 @@ public final class HostChecks {
         fuzz(rounds);
         schedulerChecks();
         callerChecks();
+        rawCameraChecks();
         cacheChecks();
         decoderChecks();
         System.out.println("DONE pass=" + sPass + " fail=" + sFail + " in " + (System.nanoTime() - T0) / 1000000

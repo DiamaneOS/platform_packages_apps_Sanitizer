@@ -32,12 +32,16 @@ final class Callers {
     // the DECODE permission is theirs), so that they reach the VM. Debuggable builds only, like the other test hooks
     // (DebugBuild): never a caller on a user build.
     static final String CLIENT_TESTS = "de.diamaneos.decode.client.tests";
+    // The decode service's own self-test (DiamaneOSSanitizerTest, platform-signed), whose binder checks call this
+    // service as MediaProvider does. Debuggable builds only.
+    static final String SELF_TEST = "de.diamaneos.sanitizer.test";
 
-    /** A fresh list: the production callers, and on a debuggable build the client tests too. */
+    /** A fresh list: the production callers, and on a debuggable build the client tests and the self-test too. */
     static String[] allowed(boolean debuggable) {
         if (!debuggable) return PRODUCTION.clone();
-        String[] callers = Arrays.copyOf(PRODUCTION, PRODUCTION.length + 1);
+        String[] callers = Arrays.copyOf(PRODUCTION, PRODUCTION.length + 2);
         callers[PRODUCTION.length] = CLIENT_TESTS;
+        callers[PRODUCTION.length + 1] = SELF_TEST;
         return callers;
     }
 }

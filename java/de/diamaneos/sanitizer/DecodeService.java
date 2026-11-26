@@ -150,6 +150,11 @@ public final class DecodeService extends Service {
     });
 
     private Decoder.Request run(DecodeRequest request, int op, int a, int b) {
+        return run(request, op, a, b, 0, 0, 0);
+    }
+
+    // c, d, e: a region's width, height and sample size (GuestLink.OP_REGION).
+    private Decoder.Request run(DecodeRequest request, int op, int a, int b, int c, int d, int e) {
         boolean waiting = request != null && request.priority == IDecodeService.PRIORITY_USER_WAITING;
         long deadline = SystemClock.uptimeMillis() + (waiting ? USER_WAITING_MILLIS : BACKGROUND_MILLIS);
         String lane = request != null && request.ownerPackage != null ? request.ownerPackage : "";
@@ -167,8 +172,8 @@ public final class DecodeService extends Service {
             FdChannel.Input in = read(request, op, lane);
             if (in == null) return failed; // the read did not end in time: unavailable
             if (in.status != FdChannel.Input.OK) {
-                // Only a file too large or unreadable is a verdict. No memory now, a slow read or a turn to wait for
-                // is "try again later".
+                // Only a file too large is a verdict. No memory now, a slow or failed read or a turn to wait for is
+                // "try again later".
                 failed.status = in.status == FdChannel.Input.TOO_LARGE ? GuestLink.INVALID : Decoder.UNAVAILABLE;
                 return failed;
             }
@@ -176,6 +181,9 @@ public final class DecodeService extends Service {
             r.user = Binder.getCallingUid() / 100000; // the Android user (UserHandle.PER_USER_RANGE)
             r.source = in.source;
             r.digest = in.digest;
+            r.c = c;
+            r.d = d;
+            r.e = e;
             in = null; // the request owns the bytes now, and drops them when the VM's reply begins
             return mDecoder.run(r);
         } finally {
@@ -192,7 +200,7 @@ public final class DecodeService extends Service {
         int max = head ? IDecodeService.MAX_PROBE_BYTES : IDecodeService.MAX_BUFFERED_BYTES;
         // Decided on the reader thread from fstat, which can stall on FUSE too.
         long headAbove = op == GuestLink.OP_METADATA ? IDecodeService.MAX_BUFFERED_BYTES : Long.MAX_VALUE;
-        boolean stream = op == GuestLink.OP_THUMBNAIL;
+        boolean stream = op == GuestLink.OP_THUMBNAIL || op == GuestLink.OP_REGION;
         long deadline = SystemClock.uptimeMillis() + READ_MILLIS;
         FdChannel channel = new FdChannel(request.file);
         Object lock = new Object();
@@ -203,6 +211,13 @@ public final class DecodeService extends Service {
                     IDecodeService.MAX_INPUT_BYTES, deadline, mDecoder, lane) : null;
             if (in == null) {
                 in = channel.readInput(max, head, headAbove, IDecodeService.MAX_PROBE_BYTES, deadline, mDecoder, lane);
+            }
+            // A raw camera file's size is its preview's, which can lie beyond the head: probed whole (up to the
+            // buffered cap), as Android's codec reads it, when the file can be read again from its start.
+            if (head && in.status == FdChannel.Input.OK && in.len == IDecodeService.MAX_PROBE_BYTES
+                    && GuestLink.rawCamera(in.data, in.len) && channel.readsAgain()) {
+                mDecoder.release(lane, in.reserved);
+                in = channel.readInput(IDecodeService.MAX_BUFFERED_BYTES, true, deadline, mDecoder, lane);
             }
             synchronized (lock) {
                 if (abandoned[0]) {
@@ -306,6 +321,20 @@ public final class DecodeService extends Service {
                 return thumbnail(request, maxWidth, maxHeight, Binder.getCallingUid());
             } catch (Throwable t) {
                 Log.e(TAG, "decodeThumbnail", t);
+                Thumbnail th = new Thumbnail();
+                th.status = IDecodeService.STATUS_UNAVAILABLE;
+                return th;
+            }
+        }
+
+        @Override
+        public Thumbnail decodeRegion(DecodeRequest request, int left, int top, int width, int height,
+                int sampleSize) {
+            checkCaller();
+            try {
+                return region(request, left, top, width, height, sampleSize, Binder.getCallingUid());
+            } catch (Throwable t) {
+                Log.e(TAG, "decodeRegion", t);
                 Thumbnail th = new Thumbnail();
                 th.status = IDecodeService.STATUS_UNAVAILABLE;
                 return th;
@@ -417,7 +446,24 @@ public final class DecodeService extends Service {
             t.status = IDecodeService.STATUS_INVALID;
             return t;
         }
-        Decoder.Request r = run(request, GuestLink.OP_THUMBNAIL, maxWidth, maxHeight);
+        return held(run(request, GuestLink.OP_THUMBNAIL, maxWidth, maxHeight), maxWidth, maxHeight, uid);
+    }
+
+    // A region of the stored image at full detail (GuestLink.OP_REGION), held and read in stripes like a thumbnail.
+    private Thumbnail region(DecodeRequest request, int left, int top, int width, int height, int sample, int uid) {
+        if (!GuestLink.regionArgsOk(left, top, width, height, sample)) {
+            closeQuietly(request);
+            Thumbnail t = new Thumbnail();
+            t.status = IDecodeService.STATUS_INVALID;
+            return t;
+        }
+        return held(run(request, GuestLink.OP_REGION, left, top, width, height, sample),
+                GuestLink.regionOut(width, sample), GuestLink.regionOut(height, sample), uid);
+    }
+
+    // The answer of a thumbnail or region request behind a handle, checked against its box.
+    private Thumbnail held(Decoder.Request r, int maxWidth, int maxHeight, int uid) {
+        Thumbnail t = new Thumbnail();
         t.status = status(r.status);
         if (t.status != IDecodeService.STATUS_OK) return t;
         GuestLink.Answer a = r.answer;
@@ -433,6 +479,7 @@ public final class DecodeService extends Service {
             t.width = a.width;
             t.height = a.height;
             t.rotation = a.extra;
+            t.mirrored = a.mirrored;
             t.colorSpace = a.colorSpace;
             t.stripeRows = Math.min(a.height, Math.max(1, IDecodeService.MAX_STRIPE_BYTES / (a.width * 4)));
             long handle;

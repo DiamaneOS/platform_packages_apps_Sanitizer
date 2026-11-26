@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include <webp/decode.h>
@@ -54,11 +55,20 @@ bool fits(uint64_t bytes) {
     return arena_room(bytes + kSlack);
 }
 
-// Decodes data into rgba (premultiplied, external memory), scaled to ow x oh when that differs from w x h.
-bool decode_into(const uint8_t* data, size_t size, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint8_t* rgba) {
+// Decodes data into rgba (premultiplied, external memory), scaled to ow x oh when that differs from w x h. With a
+// crop (cw > 0), only the part cx, cy, cw x ch of the image is decoded, and w x h is that part's size.
+bool decode_into(const uint8_t* data, size_t size, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint8_t* rgba,
+                 uint32_t cx = 0, uint32_t cy = 0, uint32_t cw = 0, uint32_t ch = 0) {
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config)) return false;
     config.options.use_threads = 0;
+    if (cw != 0) {
+        config.options.use_cropping = 1;
+        config.options.crop_left = static_cast<int>(cx);
+        config.options.crop_top = static_cast<int>(cy);
+        config.options.crop_width = static_cast<int>(cw);
+        config.options.crop_height = static_cast<int>(ch);
+    }
     if (ow != w || oh != h) {
         config.options.use_scaling = 1;
         config.options.scaled_width = static_cast<int>(ow);
@@ -78,11 +88,65 @@ bool decode_into(const uint8_t* data, size_t size, uint32_t w, uint32_t h, uint3
 bool decode_still(const uint8_t* data, size_t size, const WebPBitstreamFeatures& f, uint32_t maxW, uint32_t maxH,
                   Sink* sink) {
     uint32_t w = static_cast<uint32_t>(f.width), h = static_cast<uint32_t>(f.height), ow, oh;
-    fit_box(w, h, maxW, maxH, &ow, &oh);
+    uint32_t cx = 0, cy = 0, cw = 0, ch = 0;
+    if (gRegion.on && ((gRegion.left | gRegion.top) & 1) == 0) {
+        // A region at an even corner, as Android's region decoder always asks libwebp for one (Skia moves an odd
+        // corner up and left by a pixel): libwebp cuts it and scales it to the sampled size itself, a part rounded
+        // down and the whole image to the nearest size (SkScalingCodec), so the pixels are Android's.
+        RegionAsk& r = gRegion;
+        if (!region_args_ok(r.left, r.top, r.width, r.height, r.sample) || r.left >= w || r.top >= h ||
+            r.width > w - r.left || r.height > h - r.top) {
+            return false;
+        }
+        if (r.left == 0 && r.top == 0 && r.width == w && r.height == h) {
+            float scale = 1.0f / static_cast<float>(r.sample);
+            ow = std::max<uint32_t>(1, static_cast<uint32_t>(std::floor(scale * static_cast<float>(w) + 0.5f)));
+            oh = std::max<uint32_t>(1, static_cast<uint32_t>(std::floor(scale * static_cast<float>(h) + 0.5f)));
+        } else {
+            cx = r.left;
+            cy = r.top;
+            cw = r.width;
+            ch = r.height;
+            ow = sampled_size(cw, r.sample);
+            oh = sampled_size(ch, r.sample);
+            w = cw;
+            h = ch;
+        }
+        r.fullW = static_cast<uint32_t>(f.width);
+        r.fullH = static_cast<uint32_t>(f.height);
+        r.mode = kRegionExact;
+    } else if (gRegion.on) {
+        // A region at an odd corner: libwebp decodes the part around it from the even corner below at the sample
+        // size, and region_output cuts the rect from it with an area filter.
+        RegionAsk& r = gRegion;
+        if (!region_args_ok(r.left, r.top, r.width, r.height, r.sample) || r.left >= w || r.top >= h ||
+            r.width > w - r.left || r.height > h - r.top) {
+            return false;
+        }
+        r.mode = kRegionArea;
+        cx = r.left & ~1u;
+        cy = r.top & ~1u;
+        cw = r.left + r.width - cx;
+        ch = r.top + r.height - cy;
+        ow = std::max<uint32_t>(1, region_out(cw, r.sample));
+        oh = std::max<uint32_t>(1, region_out(ch, r.sample));
+        r.fullW = cw;
+        r.fullH = ch;
+        r.left -= cx;
+        r.top -= cy;
+        w = cw;
+        h = ch;
+    } else {
+        fit_box(w, h, maxW, maxH, &ow, &oh);
+    }
     uint64_t out = static_cast<uint64_t>(ow) * oh * 4;
-    if (!fits(out + decoder_bytes(w, h, f.format, f.has_alpha != 0))) return false;
+    // libwebp's own memory is counted for the whole image, as for a thumbnail (a lossless image is held whole).
+    if (!fits(out + decoder_bytes(static_cast<uint32_t>(f.width), static_cast<uint32_t>(f.height), f.format,
+                                  f.has_alpha != 0))) {
+        return false;
+    }
     uint8_t* rgba = static_cast<uint8_t*>(arena_alloc(out));
-    if (rgba == nullptr || !decode_into(data, size, w, h, ow, oh, rgba)) {
+    if (rgba == nullptr || !decode_into(data, size, w, h, ow, oh, rgba, cx, cy, cw, ch)) {
         arena_free(rgba);
         return false;
     }
@@ -144,6 +208,7 @@ bool decode_first_frame(const uint8_t* data, size_t size, uint32_t maxW, uint32_
         return false;
     }
     Scaler scaler = {};
+    gRegion.mode = kRegionArea;  // a region of the first frame: an area filter over the canvas
     if (!start_output(&scaler, cw, ch, maxW, maxH, sink)) return false;
     scaler.premultiplied = true;
     uint32_t fx = static_cast<uint32_t>(it.x_offset), fy = static_cast<uint32_t>(it.y_offset);

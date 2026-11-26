@@ -88,9 +88,36 @@ java_library {
     ],
 }
 
+// The DNG SDK's part of the decoder VM program: vm/fmt_dng_sdk.cpp develops a DNG without a JPEG preview, as Skia's
+// SkRawCodec does on Android. The SDK reports errors by C++ exceptions, so this one file is built with exceptions and
+// RTTI and catches every one of them: the rest of the program has neither.
+cc_library_static {
+    name: "decoder_vm_dng_sdk",
+    host_supported: true,
+    srcs: ["vm/fmt_dng_sdk.cpp"],
+    local_include_dirs: ["vm"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    cppflags: [
+        "-fexceptions",
+        "-fno-threadsafe-statics",
+    ],
+    rtti: true,
+    static_libs: [
+        "libdng_sdk",
+        "libpiex",
+    ],
+    // expat is inside libdng_sdk (its whole static libraries): only its header here.
+    include_dirs: ["external/expat/lib"],
+    stl: "libc++_static",
+    visibility: ["//visibility:private"],
+}
+
 // The decoder VM's program and its decoders, for the device and the build machine alike. Every library is the tree's
-// own, unchanged: libjpeg-turbo, libpng, libwebp, libhevc, dav1d, piex, and Wuffs (one C file, compiled into
-// vm/fmt_wuffs.cpp with the modules it needs). The link wraps the C allocator, so that in a worker every library's
+// own, unchanged: libjpeg-turbo, libpng, libwebp, libhevc, dav1d, piex, the DNG SDK, and Wuffs (one C file, compiled
+// into vm/fmt_wuffs.cpp with the modules it needs). The link wraps the C allocator, so that in a worker every library's
 // malloc comes from the worker's fixed arena (vm/arena.cpp).
 cc_defaults {
     name: "decoder_vm_common",
@@ -121,6 +148,8 @@ cc_defaults {
         "libhevcdec",
         "libdav1d",
         "libpiex",
+        "decoder_vm_dng_sdk",
+        "libdng_sdk",
         "libbinary_parse",
         "libimage_type_recognition",
         "libtiff_directory",
@@ -138,15 +167,26 @@ cc_defaults {
         "-Wl,--wrap=memalign",
         "-Wl,--wrap=aligned_alloc",
         "-Wl,--wrap=malloc_usable_size",
+        // expat's hash salt in a worker comes from the worker's set-up, not the kernel (vm/fmt_dng_sdk.cpp).
+        "-Wl,--wrap=XML_ParserCreateNS",
     ],
     target: {
         // bionic's setjmp saves the signal mask, a system call a worker may not make (vm/decoder_vm.cpp).
         // tools/audit-vm-init.sh checks that nothing calls setjmp or sigsetjmp itself.
+        // bionic's condition variable wake is always a futex call (vm/fmt_dng_sdk.cpp): none in a worker.
         android_arm64: {
-            ldflags: ["-Wl,--wrap=setjmp"],
+            ldflags: [
+                "-Wl,--wrap=setjmp",
+                "-Wl,--wrap=pthread_cond_broadcast",
+                "-Wl,--wrap=pthread_cond_signal",
+            ],
         },
         android_x86_64: {
-            ldflags: ["-Wl,--wrap=setjmp"],
+            ldflags: [
+                "-Wl,--wrap=setjmp",
+                "-Wl,--wrap=pthread_cond_broadcast",
+                "-Wl,--wrap=pthread_cond_signal",
+            ],
         },
     },
 }
@@ -270,9 +310,10 @@ java_test_host {
     },
 }
 
-// Test builds only, installed by hand as an ordinary app: the service's classes and the self-test activity. In no
-// product's packages: a build only puts it into its output folder (an uninstallable app would leave out its code).
-android_app {
+// Test builds only, installed by hand as an ordinary app: the service's classes and the self-test activity. A test
+// helper app, so a build puts it only under the test outputs (testcases), never into a partition's folder, and no
+// image or pushed set can carry it as a system app.
+android_test_helper_app {
     name: "DiamaneOSSanitizerTest",
     package_name: "de.diamaneos.sanitizer.test",
     manifest: "test/AndroidManifest.xml",
@@ -290,5 +331,6 @@ android_app {
     resource_dirs: ["res"],
     static_libs: ["de.diamaneos.sanitizer.decode-client"],
     sdk_version: "system_current",
-    system_ext_specific: true,
+    // Holds the decode permission, so its binder checks call the real decode service.
+    certificate: "platform",
 }

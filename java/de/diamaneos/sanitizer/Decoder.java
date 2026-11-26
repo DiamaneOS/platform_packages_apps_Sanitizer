@@ -240,6 +240,7 @@ final class Decoder implements GuestLink.Budget {
     /** One request to the VM, with its answer once done. */
     static final class Request extends Scheduler.Job {
         final int op, a, b;
+        int c, d, e; // a region's width, height and sample size (GuestLink.OP_REGION), else 0
         volatile byte[] file; // dropped with its budget once the VM's big lane replies
         int user; // the calling Android user: answers are cached per user (ResultCache)
         long queuedAt; // when it was queued, for the timing log
@@ -292,7 +293,7 @@ final class Decoder implements GuestLink.Budget {
         if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK) {
             byte[] d = r.source != null ? r.digest : ResultCache.digest(r.file, r.len);
             digest = hex(d);
-            key = ResultCache.key(d, r.op, r.a, r.b, r.user);
+            key = ResultCache.key(d, r.op, r.a, r.b, r.c, r.d, r.e, r.user);
             r.cacheKey = key;
             r.digestHex = digest;
             GuestLink.Answer hit = mCache.get(key);
@@ -554,7 +555,12 @@ final class Decoder implements GuestLink.Budget {
             case GuestLink.OP_METADATA:
                 return r.source != null ? link.call(r.op, 0, 0, r.source, budget) : link.metadata(r.file, r.len, budget);
             case GuestLink.OP_FRAMES: return link.frames(r.file, r.len, r.a, r.b, budget);
-            case GuestLink.OP_HOOK: return link.hook(r.a, budget);
+            case GuestLink.OP_REGION:
+                return r.source != null ? link.region(r.source, r.a, r.b, r.c, r.d, r.e, budget)
+                                        : link.region(r.file, r.len, r.a, r.b, r.c, r.d, r.e, budget);
+            case GuestLink.OP_HOOK:
+                // Test builds: a hook with input (the leak scan) gets its bytes, as a decode does.
+                return r.file != null && r.len > 0 ? link.hook(r.a, r.file, r.len, budget) : link.hook(r.a, budget);
             default: throw new IllegalArgumentException("op");
         }
     }

@@ -44,6 +44,7 @@ enum Op : uint32_t {
     kOpMetadata = 4,   // payload: one Meta record
     kOpHook = 5,       // test builds only: arg0 selects a lockdown hook
     kOpFrames = 6,     // an animation (GIF, WebP): every frame fitting arg0 x arg1, see kMaxFrames
+    kOpRegion = 7,     // a region of the stored image at full detail, see region_args_ok
 };
 
 enum Status : int32_t {
@@ -97,12 +98,36 @@ constexpr uint32_t kMaxFramesBytes = 32u << 20;
 struct Request {
     uint32_t magic;
     uint32_t op;
-    uint32_t arg0;  // thumbnail: max width, hook: hook number
-    uint32_t arg1;  // thumbnail: max height
+    uint32_t arg0;  // thumbnail: max width, hook: hook number, region: left
+    uint32_t arg1;  // thumbnail: max height, region: top
     uint32_t inputLen;
-    uint32_t reserved[3];
+    uint32_t arg2;  // region: width
+    uint32_t arg3;  // region: height
+    uint32_t arg4;  // region: sample size
 };
 static_assert(sizeof(Request) == 32);
+
+// A region (kOpRegion): left arg0, top arg1, width arg2, height arg3 in the stored image's pixels (never turned or
+// mirrored, as Android's region decoder reads it), and a sample size arg4 of 1 to kMaxRegionSample. The reply is a
+// thumbnail with rotation 0 and no gain map: the region at full detail, sampled as Android's region decoder samples
+// it for JPEG, PNG and (at an even corner) WebP, the same size and pixels, else scaled down by an area filter. Never
+// more than region_out(width, sample) x region_out(height, sample), which is at most kMaxPixels. A region outside the
+// image is INVALID.
+constexpr uint32_t kMaxRegionSample = 64;
+
+// In a thumbnail's Reply.extra (and the worker's header) with the rotation: the pixels were mirrored left to right
+// before the turn (EXIF orientations 2, 4, 5 and 7, HEIF imir). A region never is.
+constexpr uint32_t kMirrored = 1u << 16;
+
+constexpr uint32_t region_out(uint32_t n, uint32_t sample) {
+    return sample == 0 ? 0 : static_cast<uint32_t>((static_cast<uint64_t>(n) + sample - 1) / sample);
+}
+
+constexpr bool region_args_ok(uint32_t left, uint32_t top, uint32_t width, uint32_t height, uint32_t sample) {
+    return width >= 1 && height >= 1 && sample >= 1 && sample <= kMaxRegionSample && left < kMaxDimension &&
+           top < kMaxDimension && width <= kMaxDimension - left && height <= kMaxDimension - top &&
+           static_cast<uint64_t>(region_out(width, sample)) * region_out(height, sample) <= kMaxPixels;
+}
 
 struct Reply {
     uint32_t magic;
@@ -110,7 +135,7 @@ struct Reply {
     uint32_t format;
     uint32_t width;
     uint32_t height;
-    uint32_t extra;  // probe: 1 when animated, thumbnail: rotation in degrees
+    uint32_t extra;  // probe: 1 when animated, thumbnail: rotation in degrees, plus kMirrored
     uint32_t payloadLen;
     uint32_t colorSpace;  // thumbnail: the pixels' ColorSpace, 0 otherwise
 };

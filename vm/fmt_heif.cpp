@@ -1533,6 +1533,7 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
     } else if (c.nclx.known) {
         color_from_cicp(c.nclx.primaries, c.nclx.transfer);
     }
+    gRegion.mode = kRegionArea;  // a region: an area filter (the codec's own scaling is not Skia's sampling)
     if (!start_output(&scaler, cr.w, cr.h, maxW, maxH, sink)) return false;
     scaler.premultiplied = plan->premultiplied;
     Coeffs k = {};

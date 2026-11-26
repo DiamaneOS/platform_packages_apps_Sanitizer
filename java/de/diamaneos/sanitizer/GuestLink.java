@@ -60,6 +60,11 @@ final class GuestLink implements Closeable {
     static final int OP_THUMBNAIL = 3;
     static final int OP_METADATA = 4;
     static final int OP_HOOK = 5;
+    /** A region of the stored image at full detail (vm/proto.h kOpRegion, region_args_ok). */
+    static final int OP_REGION = 7;
+    static final int MAX_REGION_SAMPLE = 64;
+    /** With a thumbnail's rotation: its pixels were mirrored left to right before the turn (vm/proto.h kMirrored). */
+    static final int MIRRORED = 1 << 16;
 
     static final int OK = 0;
     static final int UNSUPPORTED = 2;
@@ -101,6 +106,26 @@ final class GuestLink implements Closeable {
 
     static final int HEADER_BYTES = 32;
     static final int END_BYTES = 8;
+
+    /**
+     * A raw camera file by its start, as the VM program finds one: TIFF-based (DNG and most makers' formats), Olympus,
+     * Panasonic and Fujifilm. Its preview, the image Android shows, can lie anywhere in the file.
+     */
+    static boolean rawCamera(byte[] d, int len) {
+        if (len >= 8 && (startsWith(d, "II*\0") || startsWith(d, "MM\0*") || startsWith(d, "IIRO")
+                || startsWith(d, "IIRS") || startsWith(d, "MMOR") || startsWith(d, "IIU\0"))) {
+            return true;
+        }
+        return len >= 16 && startsWith(d, "FUJIFILMCCD-RAW ");
+    }
+
+    private static boolean startsWith(byte[] d, String magic) {
+        if (d.length < magic.length()) return false;
+        for (int i = 0; i < magic.length(); i++) {
+            if (d[i] != (byte) magic.charAt(i)) return false;
+        }
+        return true;
+    }
 
     /** The file to send: in memory, or read in pieces as it is sent (a regular file, which is never held whole). */
     interface Source {
@@ -175,6 +200,7 @@ final class GuestLink implements Closeable {
         int width;
         int height;
         int extra; // probe: animated, thumbnail: rotation
+        boolean mirrored; // thumbnail: mirrored left to right before the turn
         int colorSpace; // thumbnail and frames: COLOR_SRGB or COLOR_DISPLAY_P3 (vm/proto.h ColorSpace)
         int loops; // frames: how often the animation plays, 0 forever
         int gainWidth, gainHeight; // thumbnail: an Ultra HDR gain map's size, 0 when there is none
@@ -286,6 +312,35 @@ final class GuestLink implements Closeable {
         return call(op, arg0, arg1, src, deadlineMillis, true);
     }
 
+    /** The reply size of a region's side n at a sample size (vm/proto.h region_out). */
+    static int regionOut(int n, int sample) {
+        return sample < 1 ? 0 : (int) (((long) n + sample - 1) / sample);
+    }
+
+    /** The region rules of vm/proto.h region_args_ok. */
+    static boolean regionArgsOk(int left, int top, int width, int height, int sample) {
+        return width >= 1 && height >= 1 && sample >= 1 && sample <= MAX_REGION_SAMPLE && left >= 0 && top >= 0
+                && left < MAX_DIMENSION && top < MAX_DIMENSION && width <= MAX_DIMENSION - left
+                && height <= MAX_DIMENSION - top
+                && (long) regionOut(width, sample) * regionOut(height, sample) <= MAX_PIXELS;
+    }
+
+    /** A region of the stored image at full detail, scaled down by the sample size. */
+    Answer region(byte[] file, int len, int left, int top, int width, int height, int sample, long deadlineMillis)
+            throws IOException {
+        if (len < 0 || len > MAX_INPUT_BYTES || file == null || len > file.length) {
+            throw new IllegalArgumentException("input length");
+        }
+        return region(source(file, len), left, top, width, height, sample, deadlineMillis);
+    }
+
+    /** As above, the file sent from a source in pieces. */
+    Answer region(Source src, int left, int top, int width, int height, int sample, long deadlineMillis)
+            throws IOException {
+        if (!regionArgsOk(left, top, width, height, sample)) throw new IllegalArgumentException("region");
+        return call(OP_REGION, left, top, width, height, sample, src, deadlineMillis);
+    }
+
     /** An animation's frames, each fitting maxWidth x maxHeight (GIF and WebP). */
     Answer frames(byte[] file, int len, int maxWidth, int maxHeight, long deadlineMillis) throws IOException {
         return call(OP_FRAMES, maxWidth, maxHeight, file, len, 0, deadlineMillis);
@@ -322,6 +377,11 @@ final class GuestLink implements Closeable {
     }
 
     private Answer call(int op, int arg0, int arg1, Source src, long deadline, boolean unused) throws IOException {
+        return call(op, arg0, arg1, 0, 0, 0, src, deadline);
+    }
+
+    private Answer call(int op, int arg0, int arg1, int arg2, int arg3, int arg4, Source src, long deadline)
+            throws IOException {
         if (mBroken) throw new ProtocolException("link already broken");
         mReplied = false;
         mTimedOut = false;
@@ -330,7 +390,8 @@ final class GuestLink implements Closeable {
         long held = 0; // pixel budget reserved here and not handed over with an answer
         try {
             ByteBuffer rq = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-            rq.putInt(REQUEST_MAGIC).putInt(op).putInt(arg0).putInt(arg1).putInt((int) len);
+            rq.putInt(REQUEST_MAGIC).putInt(op).putInt(arg0).putInt(arg1).putInt((int) len).putInt(arg2).putInt(arg3)
+                    .putInt(arg4);
             mChannel.write(rq.array(), 0, HEADER_BYTES, deadline);
             // The file in pieces: a regular file is read as it is sent, never held whole.
             byte[] piece = new byte[(int) Math.min(len, PIECE_BYTES)];
@@ -358,7 +419,7 @@ final class GuestLink implements Closeable {
             check(magic == REPLY_MAGIC, "reply header");
             // Only a thumbnail's pixels have a colour space other than sRGB.
             check(a.colorSpace == COLOR_SRGB || (a.colorSpace == COLOR_DISPLAY_P3 && a.status == OK
-                    && (op == OP_THUMBNAIL || op == OP_HOOK || op == OP_FRAMES)), "colour space");
+                    && (op == OP_THUMBNAIL || op == OP_HOOK || op == OP_FRAMES || op == OP_REGION)), "colour space");
             if (mOnReply != null) {
                 Runnable r = mOnReply;
                 mOnReply = null;
@@ -386,9 +447,20 @@ final class GuestLink implements Closeable {
                     check(payload == 0, "probe payload");
                     break;
                 case OP_THUMBNAIL:
+                case OP_REGION:
                 case OP_HOOK:
-                    check(a.extra == 0 || a.extra == 90 || a.extra == 180 || a.extra == 270, "rotation");
                     if (op == OP_THUMBNAIL) {
+                        a.mirrored = (a.extra & MIRRORED) != 0;
+                        a.extra &= ~MIRRORED;
+                    }
+                    check(a.extra == 0 || a.extra == 90 || a.extra == 180 || a.extra == 270, "rotation");
+                    if (op == OP_REGION) {
+                        // A region: never turned, at most the reply size its request allows, no gain map.
+                        checkFormat(a.format);
+                        check(a.extra == 0, "region rotation");
+                        checkSize(a.width, a.height, regionOut(arg2, arg4), regionOut(arg3, arg4));
+                        check(payload == a.width * a.height * 4, "region pixel length");
+                    } else if (op == OP_THUMBNAIL) {
                         checkFormat(a.format);
                         // The box is for the image as shown: turned by 90 or 270 degrees, the stored image fits it
                         // the other way round.
@@ -401,13 +473,13 @@ final class GuestLink implements Closeable {
                     int baseBytes = a.width * a.height * 4;
                     // The base pixels, or (Ultra HDR, thumbnails only) the base pixels, the gain block and the gain
                     // map, whose length the block gives and is checked below.
-                    check(payload == baseBytes || (op == OP_THUMBNAIL && payload > baseBytes + GAIN_BLOCK_BYTES),
-                            "pixel length");
+                    // A gain map is at most the base image's size, so the payload at most twice the base and the block.
+                    check(payload == baseBytes || (op == OP_THUMBNAIL && payload > baseBytes + GAIN_BLOCK_BYTES
+                            && payload <= 2L * baseBytes + GAIN_BLOCK_BYTES), "pixel length");
                     if (mBudget != null && !mBudget.reserve(mLane, payload)) {
                         // No memory for these pixels now: read past them, keep the link, answer "try later".
                         drain(payload, deadline);
-                        ByteBuffer skipped = readExact(END_BYTES, deadline);
-                        check(skipped.getInt() == END_MAGIC, "end");
+                        readPixelsEnd(deadline);
                         Answer later = new Answer();
                         later.status = INTERNAL;
                         later.noBudget = true;
@@ -434,15 +506,12 @@ final class GuestLink implements Closeable {
                     // A worker that failed after its header: the VM kept the length with zeros and its trailer says
                     // INVALID (the file), INTERNAL (the worker died), BUSY (not the file) or, from the small lane,
                     // BIG_LANE. A clean answer, not a broken link. Never UNSUPPORTED after pixels.
-                    ByteBuffer e = readExact(END_BYTES, deadline);
-                    check(e.getInt() == END_MAGIC, "end");
-                    int endStatus = e.getInt();
-                    if (endStatus == INVALID || endStatus == INTERNAL || endStatus == BUSY || endStatus == BIG_LANE) {
+                    int endStatus = readPixelsEnd(deadline);
+                    if (endStatus != OK) {
                         Answer bad = new Answer();
                         bad.status = endStatus;
                         return bad;
                     }
-                    check(endStatus == OK, "end status " + endStatus);
                     checkPremultiplied(pixels);
                     if (a.gainPixels != null) {
                         for (int i = 3; i < a.gainPixels.length; i += 4) {
@@ -463,8 +532,7 @@ final class GuestLink implements Closeable {
                             "frames length");
                     if (mBudget != null && !mBudget.reserve(mLane, payload)) {
                         drain(payload, deadline);
-                        ByteBuffer frameSkipped = readExact(END_BYTES, deadline);
-                        check(frameSkipped.getInt() == END_MAGIC, "end");
+                        readPixelsEnd(deadline);
                         Answer noRoom = new Answer();
                         noRoom.status = INTERNAL;
                         noRoom.noBudget = true;
@@ -479,15 +547,12 @@ final class GuestLink implements Closeable {
                         durations[i] = readExact(4, deadline).getInt();
                         readInto(framePixels, (int) (i * frame), (int) frame, deadline);
                     }
-                    ByteBuffer fe = readExact(END_BYTES, deadline);
-                    check(fe.getInt() == END_MAGIC, "end");
-                    int frameEnd = fe.getInt();
-                    if (frameEnd == INVALID || frameEnd == INTERNAL || frameEnd == BUSY || frameEnd == BIG_LANE) {
+                    int frameEnd = readPixelsEnd(deadline);
+                    if (frameEnd != OK) {
                         Answer failed = new Answer();
                         failed.status = frameEnd;
                         return failed;
                     }
-                    check(frameEnd == OK, "end status " + frameEnd);
                     check(loops >= 0 && loops <= 65535, "loops");
                     for (int d : durations) check(d >= 0 && d <= MAX_FRAME_MILLIS, "frame duration");
                     checkPremultiplied(framePixels);
@@ -532,6 +597,19 @@ final class GuestLink implements Closeable {
             if (k <= 0) throw new ProtocolException("stream ended in skipped pixels");
             n -= k;
         }
+    }
+
+    /**
+     * The trailer after pixels, read or skipped: OK, or the verdict of a worker that failed after its header (INVALID,
+     * INTERNAL, BUSY, BIG_LANE). Anything else breaks the link, also when the pixels were skipped.
+     */
+    private int readPixelsEnd(long deadline) throws IOException {
+        ByteBuffer e = readExact(END_BYTES, deadline);
+        check(e.getInt() == END_MAGIC, "end");
+        int status = e.getInt();
+        check(status == OK || status == INVALID || status == INTERNAL || status == BUSY || status == BIG_LANE,
+                "end status " + status);
+        return status;
     }
 
     private void readEnd(int status, long deadline) throws IOException {

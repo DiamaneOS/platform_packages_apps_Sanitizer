@@ -21,9 +21,9 @@ import android.app.Application;
 import java.io.File;
 
 /**
- * Test builds only: the self-test app's application. Its decode service runs the test VM image adb pushed to
+ * Test builds only: the self-test app's application. Its test VMs run the VM image adb pushed to
  * /data/local/tmp/decoder-vm/ (shell_data_file, a label the VM manager accepts for a protected VM's kernel, unlike
- * this app's own files), under a test permission, and only the app itself may call it. Debuggable builds only.
+ * this app's own files). Its binder checks call the real decode service. Debuggable builds only.
  */
 public final class TestApp extends Application implements DecoderProvider {
     static final String PERMISSION = "de.diamaneos.sanitizer.test.permission.DECODE";

@@ -45,7 +45,9 @@ done
 found=$(for t in pthread_once __cxa_guard_acquire gettid sigprocmask __rt_sigprocmask sched_getaffinity clock_gettime; do
   callers $t | sed "s/^/$t /"
 done | sort -u)
-allowed=$(grep -v '^#' "$HERE/audit-vm-init.allow" | awk 'NF >= 2 {print $1, $2}' | sort -u)
+allow_files=("$HERE/audit-vm-init.allow")
+if [ "${TEST_PROGRAM:-0}" = 1 ]; then allow_files+=("$HERE/audit-vm-init-test.allow"); fi
+allowed=$(grep -h -v '^#' "${allow_files[@]}" | awk 'NF >= 2 {print $1, $2}' | sort -u)
 new=$(comm -23 <(echo "$found") <(echo "$allowed"))
 gone=$(comm -13 <(echo "$found") <(echo "$allowed"))
 if [ -z "$new" ]; then

@@ -35,13 +35,16 @@ final class ResultCache {
 
     private static final class Key {
         final byte[] digest;
-        final int op, a, b, user;
+        final int op, a, b, c, d, e, user;
 
-        Key(byte[] digest, int op, int a, int b, int user) {
+        Key(byte[] digest, int op, int a, int b, int c, int d, int e, int user) {
             this.digest = digest;
             this.op = op;
             this.a = a;
             this.b = b;
+            this.c = c;
+            this.d = d;
+            this.e = e;
             this.user = user;
         }
 
@@ -49,12 +52,13 @@ final class ResultCache {
         public boolean equals(Object o) {
             if (!(o instanceof Key)) return false;
             Key k = (Key) o;
-            return op == k.op && a == k.a && b == k.b && user == k.user && Arrays.equals(digest, k.digest);
+            return op == k.op && a == k.a && b == k.b && c == k.c && d == k.d && e == k.e && user == k.user
+                    && Arrays.equals(digest, k.digest);
         }
 
         @Override
         public int hashCode() {
-            return Arrays.hashCode(digest) * 31 + op * 7 + a * 3 + b + user * 1009;
+            return Arrays.hashCode(digest) * 31 + op * 7 + a * 3 + b + c * 5 + d * 11 + e * 13 + user * 1009;
         }
     }
 
@@ -72,7 +76,12 @@ final class ResultCache {
     }
 
     static Object key(byte[] digest, int op, int a, int b, int user) {
-        return new Key(digest, op, a, b, user);
+        return new Key(digest, op, a, b, 0, 0, 0, user);
+    }
+
+    /** The key of a request with three more arguments (a region's width, height and sample size). */
+    static Object key(byte[] digest, int op, int a, int b, int c, int d, int e, int user) {
+        return new Key(digest, op, a, b, c, d, e, user);
     }
 
     synchronized GuestLink.Answer get(Object key) {

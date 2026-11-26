@@ -90,6 +90,18 @@ final class FdChannel implements GuestLink.Channel {
         }
     }
 
+    // A read at an offset of a regular file (no poll: a regular file is always ready).
+    private int pread(byte[] b, int off, int len, long at, long deadline) throws IOException {
+        for (;;) {
+            if (SystemClock.uptimeMillis() > deadline) throw new InterruptedIOException("deadline");
+            try {
+                return Os.pread(mFd, b, off, len, at);
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.EINTR && e.errno != OsConstants.EAGAIN) throw new IOException(e);
+            }
+        }
+    }
+
     @Override
     public void write(byte[] b, int off, int len, long deadline) throws IOException {
         while (len > 0) {
@@ -107,9 +119,10 @@ final class FdChannel implements GuestLink.Channel {
     /** A caller's file as read: the bytes in data[0, len), and how much of the memory budget it holds. */
     static final class Input {
         static final int OK = 0;
-        static final int TOO_LARGE = 1; // or unreadable in time: a verdict on the caller's file
+        static final int TOO_LARGE = 1; // a verdict on the caller's file
         static final int NO_MEMORY = 2; // the service holds too much right now: try again later
         static final int LATER = 3; // the read did not finish in time or had to wait its turn: try again later
+        static final int UNREADABLE = 4; // a read failed (an I/O error, a file that changed): try again later
 
         int status;
         byte[] data;
@@ -217,7 +230,7 @@ final class FdChannel implements GuestLink.Channel {
             in.status = Input.LATER;
             return in;
         } catch (IOException | ErrnoException | NoSuchAlgorithmException e) {
-            in.status = Input.TOO_LARGE;
+            in.status = Input.UNREADABLE;
             return in;
         } finally {
             if (hashing) HASHING.release();
@@ -316,6 +329,15 @@ final class FdChannel implements GuestLink.Channel {
         }
     }
 
+    /** Whether the file is read at offsets (a regular file), so a second read gets the same bytes from its start. */
+    boolean readsAgain() {
+        try {
+            return OsConstants.S_ISREG(Os.fstat(mFd).st_mode);
+        } catch (ErrnoException e) {
+            return false;
+        }
+    }
+
     /**
      * Reads the stream, at most max bytes, taking every buffer from the lane's budget before it is allocated. With
      * prefix, a longer stream is cut at max instead of refused (a probe needs only the header). A regular file is read
@@ -330,11 +352,19 @@ final class FdChannel implements GuestLink.Channel {
     Input readInput(int max, boolean prefix, long headAbove, int headMax, long deadline, Decoder budget, String lane) {
         Input in = new Input();
         long size = -1;
+        // A regular file is read at offsets from where it stands (pread), never moving its offset, which every copy
+        // of the descriptor shares: two requests for the same file never read each other's bytes.
+        long base = -1;
         try {
             StructStat st = Os.fstat(mFd);
-            if (OsConstants.S_ISREG(st.st_mode)) size = st.st_size;
+            if (OsConstants.S_ISREG(st.st_mode)) {
+                size = st.st_size;
+                base = Os.lseek(mFd, 0, OsConstants.SEEK_CUR);
+            }
         } catch (ErrnoException ignored) {
             // read as a stream
+            size = -1;
+            base = -1;
         }
         if (size > headAbove) {
             max = headMax;
@@ -371,7 +401,8 @@ final class FdChannel implements GuestLink.Channel {
                     reserved -= buf.length;
                     buf = grown;
                 }
-                int k = read(buf, used, buf.length - used, deadline);
+                int k = base >= 0 ? pread(buf, used, buf.length - used, base + used, deadline)
+                        : read(buf, used, buf.length - used, deadline);
                 if (k <= 0) break;
                 used += k;
             }
@@ -393,7 +424,7 @@ final class FdChannel implements GuestLink.Channel {
             in.status = Input.LATER;
             return in;
         } catch (IOException e) {
-            in.status = Input.TOO_LARGE;
+            in.status = Input.UNREADABLE;
             return in;
         } catch (Throwable t) {
             in.status = Input.NO_MEMORY;

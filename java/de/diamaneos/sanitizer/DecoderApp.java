@@ -17,6 +17,7 @@
 package de.diamaneos.sanitizer;
 
 import android.app.Application;
+import android.os.Process;
 
 import java.io.File;
 
@@ -47,7 +48,11 @@ public final class DecoderApp extends Application implements DecoderProvider {
     @Override
     public void onCreate() {
         super.onCreate();
-        decoder().warmUp();
+        // Only the service's own process holds the VM. The isolated process that reads app resources
+        // (AppImagesService) runs this too and may not start a VM (isolated_app has no hypervisor access).
+        if (!Process.isIsolated() && getPackageName().equals(Application.getProcessName())) {
+            decoder().warmUp();
+        }
     }
 
     @Override

@@ -1,0 +1,3 @@
+# Test program only: the DNG constructors under their base-object names.
+__cxa_guard_acquire _ZN10dng_renderC2ER8dng_hostRK12dng_negative
+__cxa_guard_acquire _ZN25dng_rgb_to_rgb_table_dataC2ER8dng_hostRK13dng_rgb_table
