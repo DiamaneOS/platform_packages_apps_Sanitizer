@@ -74,7 +74,7 @@ bool decode_into(const uint8_t* data, size_t size, uint32_t w, uint32_t h, uint3
         config.options.scaled_width = static_cast<int>(ow);
         config.options.scaled_height = static_cast<int>(oh);
     }
-    config.output.colorspace = MODE_rgbA;
+    config.output.colorspace = gStraightPixels ? MODE_RGBA : MODE_rgbA;
     config.output.is_external_memory = 1;
     config.output.u.RGBA.rgba = rgba;
     config.output.u.RGBA.stride = static_cast<int>(ow * 4);
@@ -155,7 +155,14 @@ bool decode_still(const uint8_t* data, size_t size, const WebPBitstreamFeatures&
         w = cw;
         h = ch;
     } else {
-        fit_box(w, h, maxW, maxH, &ow, &oh);
+        if (gStraightPixels) {
+            if (maxW == 0 || maxH == 0 || maxW > w || maxH > h ||
+                static_cast<uint64_t>(maxW) * maxH > kMaxPixels) return false;
+            ow = maxW;
+            oh = maxH;
+        } else {
+            fit_box(w, h, maxW, maxH, &ow, &oh);
+        }
     }
     uint64_t out = static_cast<uint64_t>(ow) * oh * 4;
     // libwebp's own memory is counted for the whole image, as for a thumbnail (a lossless image is held whole).
@@ -163,25 +170,25 @@ bool decode_still(const uint8_t* data, size_t size, const WebPBitstreamFeatures&
                                   f.has_alpha != 0))) {
         return false;
     }
-    uint8_t* rgba = static_cast<uint8_t*>(arena_calloc(out, 1));
+    struct Pixels {
+        uint8_t* rgba = nullptr;
+        Scaler scaler = {};
+        ~Pixels() {
+            scaler_free(&scaler);
+            arena_free(rgba);
+        }
+    } held;
+    held.rgba = static_cast<uint8_t*>(arena_calloc(out, 1));
     uint32_t sourceError = 0;
-    if (rgba == nullptr || !decode_into(data, size, w, h, ow, oh, rgba, cx, cy, cw, ch, &sourceError)) {
-        arena_free(rgba);
+    if (held.rgba == nullptr || !decode_into(data, size, w, h, ow, oh, held.rgba, cx, cy, cw, ch, &sourceError)) {
         return false;
     }
-    Scaler scaler = {};
-    if (!start_output(&scaler, ow, oh, ow, oh, sink)) {
-        arena_free(rgba);
-        return false;
-    }
-    scaler.premultiplied = true;
+    if (!start_output(&held.scaler, ow, oh, ow, oh, sink)) return false;
+    held.scaler.premultiplied = !gStraightPixels;
     for (uint32_t y = 0; y < oh; y++) {
-        if (!scaler_push(&scaler, rgba + static_cast<size_t>(ow) * 4 * y)) return false;
+        if (!scaler_push(&held.scaler, held.rgba + static_cast<size_t>(ow) * 4 * y)) return false;
     }
-    bool done = scaler_done(&scaler);
-    scaler_free(&scaler);
-    arena_free(rgba);
-    done = done && sink_flush(sink);
+    bool done = scaler_done(&held.scaler) && sink_flush(sink);
     if (done) gOutcome.sourceError = sourceError;
     return done;
 }
@@ -222,30 +229,42 @@ bool decode_first_frame(const uint8_t* data, size_t size, uint32_t maxW, uint32_
         !fits(frame + static_cast<uint64_t>(cw) * 4 + decoder_bytes(fw, fh, f.format, f.has_alpha != 0))) {
         return false;
     }
-    uint8_t* rgba = static_cast<uint8_t*>(arena_alloc(frame));
-    uint8_t* row = static_cast<uint8_t*>(arena_alloc(static_cast<size_t>(cw) * 4));
-    if (rgba == nullptr || row == nullptr ||
-        !decode_into(it.fragment.bytes, it.fragment.size, fw, fh, fw, fh, rgba)) {
-        return false;
+    if (gStraightPixels && !gRegion.on && it.x_offset == 0 && it.y_offset == 0 && fw == cw && fh == ch) {
+        return decode_still(it.fragment.bytes, it.fragment.size, f, maxW, maxH, sink);
     }
-    Scaler scaler = {};
-    gRegion.mode = kRegionArea;  // a region of the first frame: an area filter over the canvas
-    if (!start_output(&scaler, cw, ch, maxW, maxH, sink)) return false;
-    scaler.premultiplied = true;
+    struct Pixels {
+        uint8_t* rgba = nullptr;
+        uint8_t* row = nullptr;
+        Scaler scaler = {};
+        ~Pixels() {
+            scaler_free(&scaler);
+            arena_free(row);
+            arena_free(rgba);
+        }
+    } held;
+    held.rgba = static_cast<uint8_t*>(arena_alloc(frame));
+    held.row = static_cast<uint8_t*>(arena_alloc(static_cast<size_t>(cw) * 4));
+    if (held.rgba == nullptr || held.row == nullptr ||
+        !decode_into(it.fragment.bytes, it.fragment.size, fw, fh, fw, fh, held.rgba)) return false;
+    Scaler* scaler = &held.scaler;
+    gRegion.mode = kRegionArea;
+    if (gStraightPixels && !gRegion.on) {
+        if (maxW == 0 || maxH == 0 || maxW > cw || maxH > ch ||
+            static_cast<uint64_t>(maxW) * maxH > kMaxPixels ||
+            !scaler_straight_webp(scaler, cw, ch, maxW, maxH, sink) ||
+            !sink_header(sink, maxW, maxH)) return false;
+    } else if (!start_output(scaler, cw, ch, maxW, maxH, sink)) return false;
+    scaler->premultiplied = !gStraightPixels;
     uint32_t fx = static_cast<uint32_t>(it.x_offset), fy = static_cast<uint32_t>(it.y_offset);
     for (uint32_t y = 0; y < ch; y++) {
-        memset(row, 0, static_cast<size_t>(cw) * 4);
+        memset(held.row, 0, static_cast<size_t>(cw) * 4);
         if (y >= fy && y < fy + fh) {
-            memcpy(row + static_cast<size_t>(fx) * 4, rgba + static_cast<size_t>(y - fy) * fw * 4,
+            memcpy(held.row + static_cast<size_t>(fx) * 4, held.rgba + static_cast<size_t>(y - fy) * fw * 4,
                    static_cast<size_t>(fw) * 4);
         }
-        if (!scaler_push(&scaler, row)) return false;
+        if (!scaler_push(scaler, held.row)) return false;
     }
-    bool done = scaler_done(&scaler);
-    scaler_free(&scaler);
-    arena_free(row);
-    arena_free(rgba);
-    return done && sink_flush(sink);
+    return scaler_done(scaler) && sink_flush(sink);
 }
 
 // The file's ICC profile (an extended file's ICCP chunk), for the colour conversion.
@@ -284,8 +303,101 @@ bool decode_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
                            : decode_still(data, size, f, maxW, maxH, sink);
 }
 
+// The latest key frame at or before frame `want` (0-based), by libwebp's anim_decode IsKeyFrame: the first frame, a
+// canvas-sized frame without alpha or without blending, or a frame after one disposed to background that was
+// canvas-sized or itself a key frame.
+static uint32_t webp_key_frame(WebPDemuxer* dmx, uint32_t want, uint64_t cw, uint64_t ch) {
+    WebPIterator it;
+    if (want == 0 || !WebPDemuxGetFrame(dmx, 1, &it)) return 0;
+    uint32_t key = 0, i = 0;
+    bool previousKey = false, previousWhole = false;
+    int previousDispose = WEBP_MUX_DISPOSE_NONE;
+    do {
+        const bool whole = static_cast<uint64_t>(it.width) == cw && static_cast<uint64_t>(it.height) == ch;
+        const bool isKey = i == 0 || ((!it.has_alpha || it.blend_method == WEBP_MUX_NO_BLEND) && whole) ||
+                           (previousDispose == WEBP_MUX_DISPOSE_BACKGROUND && (previousWhole || previousKey));
+        if (isKey) key = i;
+        previousKey = isKey;
+        previousWhole = whole;
+        previousDispose = it.dispose_method;
+        i++;
+    } while (i <= want && WebPDemuxNextFrame(&it));
+    WebPDemuxReleaseIterator(&it);
+    return key;
+}
+
+static void put24(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8);
+    p[2] = static_cast<uint8_t>(v >> 16);
+}
+
+// Frames from (0-based) to last of an animated WebP as an animated WebP of their own: VP8X, ANIM and an ANMF chunk
+// per frame, rebuilt from the demuxer's frame fields, the frame's own chunks copied as they are. Starting at a key
+// frame, libwebp's animation decoder composes these frames as it composes them in the whole file. Arena memory, at
+// most the input's size and the headers.
+static uint8_t* webp_tail(WebPDemuxer* dmx, uint32_t from, uint32_t last, uint64_t cw, uint64_t ch, uint32_t loops,
+                   size_t* size) {
+    WebPIterator it;
+    uint64_t bytes = 12 + 18 + 14;
+    if (!WebPDemuxGetFrame(dmx, static_cast<int>(from + 1), &it)) return nullptr;
+    for (uint32_t i = from; i <= last; i++) {
+        bytes += 8 + 16 + it.fragment.size + (it.fragment.size & 1);
+        if (i < last && !WebPDemuxNextFrame(&it)) {
+            WebPDemuxReleaseIterator(&it);
+            return nullptr;
+        }
+    }
+    WebPDemuxReleaseIterator(&it);
+    if (bytes > 0xfffffff0u || !fits(bytes)) return nullptr;
+    uint8_t* out = static_cast<uint8_t*>(arena_alloc(static_cast<size_t>(bytes)));
+    if (out == nullptr) return nullptr;
+    uint8_t* p = out;
+    auto u32 = [&](uint32_t v) {
+        put24(p, v);
+        p[3] = static_cast<uint8_t>(v >> 24);
+        p += 4;
+    };
+    memcpy(p, "RIFF", 4); p += 4;
+    u32(static_cast<uint32_t>(bytes - 8));
+    memcpy(p, "WEBPVP8X", 8); p += 8;
+    u32(10);
+    *p++ = 0x02 | 0x10;  // animation, alpha
+    *p++ = 0; *p++ = 0; *p++ = 0;
+    put24(p, static_cast<uint32_t>(cw - 1)); p += 3;
+    put24(p, static_cast<uint32_t>(ch - 1)); p += 3;
+    memcpy(p, "ANIM", 4); p += 4;
+    u32(6);
+    u32(0);
+    *p++ = static_cast<uint8_t>(loops);
+    *p++ = static_cast<uint8_t>(loops >> 8);
+    if (!WebPDemuxGetFrame(dmx, static_cast<int>(from + 1), &it)) {
+        arena_free(out);
+        return nullptr;
+    }
+    for (uint32_t i = from; i <= last; i++) {
+        memcpy(p, "ANMF", 4); p += 4;
+        u32(static_cast<uint32_t>(16 + it.fragment.size));
+        put24(p, static_cast<uint32_t>(it.x_offset / 2)); p += 3;
+        put24(p, static_cast<uint32_t>(it.y_offset / 2)); p += 3;
+        put24(p, static_cast<uint32_t>(it.width - 1)); p += 3;
+        put24(p, static_cast<uint32_t>(it.height - 1)); p += 3;
+        put24(p, static_cast<uint32_t>(std::min(it.duration, 0xffffff))); p += 3;
+        *p++ = static_cast<uint8_t>((it.blend_method == WEBP_MUX_NO_BLEND ? 2 : 0) |
+                                    (it.dispose_method == WEBP_MUX_DISPOSE_BACKGROUND ? 1 : 0));
+        memcpy(p, it.fragment.bytes, it.fragment.size);
+        p += it.fragment.size;
+        if (it.fragment.size & 1) *p++ = 0;
+        if (i < last) WebPDemuxNextFrame(&it);
+    }
+    WebPDemuxReleaseIterator(&it);
+    *size = static_cast<size_t>(p - out);
+    return out;
+}
+
 // An animated WebP frame by frame (kOpFrames): libwebp's animation decoder composes each frame onto the canvas
-// (blending, disposal) as Android's players show it, and gives its end time.
+// (blending, disposal) as Android's players show it, and gives its end time. A window starts at its latest key
+// frame (webp_key_frame), decoded from a rebuilt animation of the frames from there to the window's end.
 bool frames_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink) {
     webp_colour(data, size);
     WebPData wd = {data, size};
@@ -294,14 +406,29 @@ bool frames_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
     opt.color_mode = MODE_rgbA;
     opt.use_threads = 0;
     // Admit both canvases and the largest possible frame decoder before libwebp allocates them.
-    WebPDemuxer* dmx = WebPDemux(&wd);
-    if (dmx == nullptr) return false;
-    uint64_t cw = WebPDemuxGetI(dmx, WEBP_FF_CANVAS_WIDTH), ch = WebPDemuxGetI(dmx, WEBP_FF_CANVAS_HEIGHT);
-    WebPDemuxDelete(dmx);
+    struct Demuxed {
+        WebPDemuxer* d;
+        uint8_t* tail;
+        ~Demuxed() { WebPDemuxDelete(d); arena_free(tail); }
+    } dmx = {WebPDemux(&wd), nullptr};
+    if (dmx.d == nullptr) return false;
+    uint64_t cw = WebPDemuxGetI(dmx.d, WEBP_FF_CANVAS_WIDTH), ch = WebPDemuxGetI(dmx.d, WEBP_FF_CANVAS_HEIGHT);
+    const uint32_t frameCount = WebPDemuxGetI(dmx.d, WEBP_FF_FRAME_COUNT);
     if (cw == 0 || ch == 0 || cw > kMaxDimension || ch > kMaxDimension || cw * ch > kWebpMaxPixels ||
+        frameCount == 0 || frameCount > frames_limit() ||
         !fits(cw * ch * 8 + decoder_bytes(static_cast<uint32_t>(cw),
                                                static_cast<uint32_t>(ch), 2, true))) {
         return false;
+    }
+    const uint32_t key = std::min(webp_key_frame(dmx.d, frames_target(), cw, ch), frameCount - 1);
+    if (key > 0) {
+        // The window's end: its first frame and at most kMaxFrames after it (frames_window_count never asks more).
+        const uint32_t last = static_cast<uint32_t>(std::min<uint64_t>(
+                frameCount - 1, static_cast<uint64_t>(frames_target()) + kMaxFrames - 1));
+        size_t tailSize = 0;
+        dmx.tail = webp_tail(dmx.d, key, last, cw, ch, WebPDemuxGetI(dmx.d, WEBP_FF_LOOP_COUNT), &tailSize);
+        if (dmx.tail == nullptr) return false;
+        wd = {dmx.tail, tailSize};
     }
     struct Closer {
         WebPAnimDecoder* d;
@@ -313,19 +440,20 @@ bool frames_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
         info.frame_count == 0) {
         return false;
     }
-    if (info.frame_count > kMaxFrames) return false;
-    uint32_t count = info.frame_count;
+    if (key == 0 ? info.frame_count != frameCount : info.frame_count > frameCount - key) return false;
+    uint32_t count = frameCount;
     FramesGuard storage;
     FramesOut& out = storage.out;
-    if (!frames_begin(&out, static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), count, info.loop_count, maxW,
-                      maxH, sink)) {
+    if (!frames_begin(&out, static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), count,
+                      WebPDemuxGetI(dmx.d, WEBP_FF_LOOP_COUNT), maxW, maxH, sink)) {
         return false;
     }
+    frames_seek(&out, key);
     // A damaged later frame: the frames from there stay on the last good picture (a damaged first one fails).
     int previous = 0;
     uint8_t* last = nullptr;
     bool broken = false;
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = key; i < count && frames_more(&out); i++) {
         uint8_t* canvas = nullptr;
         int timestamp = 0;
         uint64_t ms = 0;

@@ -22,6 +22,7 @@ import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.virtualmachine.VirtualMachine;
+import android.system.virtualmachine.VirtualMachine.LifecycleOutcome;
 import android.system.virtualmachine.VirtualMachineCallback;
 import android.system.virtualmachine.VirtualMachineConfig;
 import android.system.virtualmachine.VirtualMachineManager;
@@ -58,7 +59,9 @@ final class GuestVm implements Decoder.Vm {
     private File mKernel;
     private File mInitrd;
     private final long mMemoryBytes;
-    private final Executor mCallbacks = Executors.newSingleThreadExecutor();
+    interface Factory { VirtualMachine create() throws Exception; }
+    private final Executor mCallbacks;
+    private final Factory mFactory;
 
     private VirtualMachine mVm;
     // A kept connection per lane: [0] the big lane, [1] the small lane.
@@ -80,6 +83,13 @@ final class GuestVm implements Decoder.Vm {
     }
 
     GuestVm(Context context, File kernel, File initrd, long memoryBytes, boolean test) {
+        this(context, kernel, initrd, memoryBytes, test, null, Executors.newSingleThreadExecutor());
+    }
+
+    GuestVm(Context context, File kernel, File initrd, long memoryBytes, boolean test,
+            Factory factory, Executor callbacks) {
+        mFactory = factory;
+        mCallbacks = callbacks;
         mContext = context.createDeviceProtectedStorageContext();
         mKernel = kernel;
         mInitrd = initrd;
@@ -115,11 +125,9 @@ final class GuestVm implements Decoder.Vm {
         if (mVm == null || !mRuns.running()) start();
         final int generation = mRuns.current();
         IOException last = null;
-        while (SystemClock.uptimeMillis() < deadline) {
+        while (SystemClock.uptimeMillis() < deadline && mRuns.running(generation)) {
             try {
-                ParcelFileDescriptor pfd = mVm.connectVsock(small ? GuestLink.SMALL_PORT : GuestLink.PORT);
-                GuestLink link = new GuestLink(FdChannel.nonBlocking(pfd), small);
-                link.ping(Math.min(deadline, SystemClock.uptimeMillis() + 2000));
+                GuestLink link = openLink(small, Math.min(deadline, SystemClock.uptimeMillis() + 2000));
                 mLinks[lane] = link;
                 return new Decoder.Connection(link, generation, false);
             } catch (Exception e) {
@@ -133,6 +141,64 @@ final class GuestVm implements Decoder.Vm {
         throw last != null ? last : new IOException("VM not ready");
     }
 
+    private GuestLink openLink(boolean small, long deadline) throws IOException {
+        ParcelFileDescriptor pfd = null;
+        GuestLink link = null;
+        try {
+            LifecycleFaults.at("vm-connect");
+            pfd = mVm.connectVsock(small ? GuestLink.SMALL_PORT : GuestLink.PORT);
+            LifecycleFaults.at("link-wrap");
+            link = new GuestLink(FdChannel.nonBlocking(pfd), small);
+            LifecycleFaults.at("link-ping");
+            link.ping(deadline);
+            return link;
+        } catch (Throwable failure) {
+            if (link != null) try { link.close(); } catch (Throwable ignored) {}
+            if (pfd != null && (link == null || !link.closed())) {
+                try { pfd.close(); } catch (Throwable ignored) {}
+            }
+            if (failure instanceof IOException) throw (IOException) failure;
+            if (failure instanceof Error) throw (Error) failure;
+            throw new IOException(failure);
+        }
+    }
+
+    /** Probe only the expected live generation. Failure never starts or stops any VM. */
+    @Override
+    public synchronized boolean probe(boolean small, int generation, long deadline) {
+        if (mVm == null || !mRuns.running(generation)) return false;
+        int lane = small ? 1 : 0;
+        GuestLink link = mLinks[lane];
+        try {
+            if (link == null || link.isBroken()) {
+                link = openLink(small, deadline);
+                mLinks[lane] = link;
+            } else link.ping(deadline);
+            return mRuns.running(generation);
+        } catch (Throwable failure) {
+            if (link != null) link.close();
+            if (mLinks[lane] == link) mLinks[lane] = null;
+            return false;
+        }
+    }
+
+    @Override
+    public synchronized Decoder.Connection link(boolean small, long deadline, Decoder.Attempt attempt)
+            throws IOException {
+        try { return link(small, deadline); }
+        finally {
+            attempt.generation = mRuns.current();
+            attempt.started = mRuns.startSucceeded(attempt.generation);
+        }
+    }
+
+    @Override public long retryWait(int generation, long now) { return mRuns.retryWait(generation, now); }
+    @Override public boolean confirmed(int generation) { return mRuns.confirmed(generation); }
+    @Override public void awaitEnd(int generation, long millis) throws InterruptedException {
+        mRuns.awaitEnd(generation, millis);
+    }
+    @Override public void switching(int generation) { mRuns.switching(generation); }
+
     /** Stops that start, only while it is the current one (a start only begins in link, under this lock). */
     @Override
     public synchronized void stop(int generation) {
@@ -142,73 +208,99 @@ final class GuestVm implements Decoder.Vm {
     /** Stops the VM. The next link() starts it again. */
     @Override
     public synchronized void stop() {
+        if (mVm == null) return;
+        final int generation = mRuns.current();
+        if (!mRuns.claimRecovery(generation, SystemClock.uptimeMillis())) {
+            throw new IllegalStateException("VM teardown retry pending");
+        }
+        try { stopClaimed(generation); }
+        finally { mRuns.recoveryReturned(generation); }
+    }
+
+    private void stopClaimed(int generation) {
         for (int i = 0; i < mLinks.length; i++) {
             if (mLinks[i] != null) mLinks[i].close();
             mLinks[i] = null;
         }
-        if (mVm == null) return;
-        final int generation = mRuns.current();
+        mRuns.observe(generation, outcome(mVm));
         mRuns.stopping();
-        Exception failure = null;
         if (!mRuns.confirmed(generation)) {
-            try {
-                // AVF stop waits for the VM process to exit. close alone swallows a failed stop, so is no proof.
-                mVm.stop();
-                mRuns.ended(generation, null);
-            } catch (Exception e) {
-                failure = e;
-                Log.w(TAG, "stop", e);
+            try { LifecycleFaults.at("vm-stop"); mRuns.observe(generation, mVm.retireAndGetLifecycleOutcome()); }
+            catch (Throwable failure) {
+                mRuns.error(generation, "VM teardown not confirmed");
             }
         }
-        try {
-            mVm.close();
-        } catch (Exception e) {
-            Log.w(TAG, "close", e);
-        }
-        if (!mRuns.confirmed(generation)) {
-            // Keep the platform reference for another try. No fresh start or user switch may pass this stop.
-            throw new IllegalStateException("VM teardown not confirmed", failure);
-        }
+        mRuns.observe(generation, outcome(mVm));
+        if (!mRuns.confirmed(generation)) throw new IllegalStateException("VM teardown not confirmed");
+        VirtualMachine retired = mVm;
         mVm = null;
+        // Close releases Java resources after the positive end. It supplies no additional stop evidence.
+        try { LifecycleFaults.at("vm-close"); retired.close(); } catch (Throwable ignored) {}
+        finally { mRuns.retired(generation); }
     }
 
     private void start() throws IOException {
         stop();
-        final int generation = mRuns.begin(); // an error is the last start's, never an older one's
+        final int generation = mRuns.begin();
+        try {
+            LifecycleFaults.at("vm-create");
+            VirtualMachine vm = mFactory != null ? mFactory.create() : create();
+            mVm = vm;
+            LifecycleFaults.at("callback-install");
+            vm.setCallback(task -> {
+                LifecycleFaults.at("callback-submit");
+                mCallbacks.execute(task);
+            }, callbacks(generation));
+            LifecycleFaults.at("vm-run");
+            vm.run();
+            mRuns.started(generation);
+            try { Log.i(TAG, "VM started, " + (mMemoryBytes >> 20) + " MiB"); } catch (Throwable ignored) {}
+        } catch (Throwable failure) {
+            mRuns.startFailed(generation, outcome(mVm));
+            if (mRuns.confirmed(generation)) {
+                VirtualMachine retired = mVm;
+                mVm = null;
+                if (retired != null) try { LifecycleFaults.at("vm-close"); retired.close(); } catch (Throwable ignored) {}
+                mRuns.retired(generation);
+            }
+            try {
+                LifecycleFaults.at("start-log");
+                String error = printable(causes(failure));
+                mRuns.detail(generation, error);
+                Log.e(TAG, "VM start failed: " + error, failure);
+            } catch (Throwable ignored) {}
+            if (failure instanceof Error) throw (Error) failure;
+            throw new IOException("VM start failed", failure);
+        }
+    }
+
+    private static LifecycleOutcome outcome(VirtualMachine vm) {
+        if (vm == null) return LifecycleOutcome.DEFINITELY_NEVER_LAUNCHED;
+        try {
+            LifecycleFaults.at("vm-observe");
+            LifecycleOutcome value = vm.getLifecycleOutcome();
+            return value == null ? LifecycleOutcome.UNKNOWN : value;
+        } catch (Throwable unavailable) { return LifecycleOutcome.UNKNOWN; }
+    }
+
+    @Override public String diagnostics(long now) { return mRuns.diagnostics(now); }
+
+    private VirtualMachine create() throws Exception {
         deleteTree(new File(mContext.getFilesDir(), OLD_COPY));
         File kernel = mKernel;
         File initrd = mInitrd;
         checkLabel(kernel, mTest);
         checkLabel(initrd, mTest);
-        try {
-            VirtualMachineConfig config = rawConfig(kernel, initrd);
-            VirtualMachineManager vmm = mContext.getSystemService(VirtualMachineManager.class);
-            // A fresh instance each start: the VM keeps no state, so it never needs its old instance data. A stored
-            // VM that no longer loads (a config of an older build) is deleted and made again (StoredVm).
-            VirtualMachine vm = StoredVm.fresh(new StoredVm.Slot<VirtualMachine>() {
-                @Override public VirtualMachine get() throws Exception { return vmm.get(NAME); }
-                @Override public void close(VirtualMachine v) throws Exception { v.close(); }
-                @Override public void delete() throws Exception { vmm.delete(NAME); }
-                @Override public VirtualMachine create() throws Exception { return vmm.create(NAME, config); }
-            }, (message, cause) -> Log.w(TAG, message + ": " + printable(causes(cause))));
-            vm.setCallback(mCallbacks, callbacks(generation));
-            // Retain custody before run, which can fail after the platform has begun starting the VM.
-            mVm = vm;
-            vm.run();
-            Log.i(TAG, "VM started, " + (mMemoryBytes >> 20) + " MiB");
-        } catch (ReflectiveOperationException e) {
-            if (mVm == null) mRuns.ended(generation, "custom VM API");
-            else mRuns.error(generation, "custom VM API");
-            throw new IOException("custom VM API", e);
-        } catch (Exception e) {
-            // The VM manager's own reason (a refused label, scattered memory, no protected VMs) goes to the log in
-            // full, with every cause.
-            String error = printable(causes(e));
-            if (mVm == null) mRuns.ended(generation, error);
-            else mRuns.error(generation, error);
-            Log.e(TAG, "VM start failed, " + (mMemoryBytes >> 20) + " MiB: " + error, e);
-            throw new IOException("VM start: " + causes(e), e);
-        }
+        VirtualMachineConfig config = rawConfig(kernel, initrd);
+        VirtualMachineManager vmm = mContext.getSystemService(VirtualMachineManager.class);
+        // A fresh instance each start: the VM keeps no state, so it never needs its old instance data. A stored
+        // VM that no longer loads (a config of an older build) is deleted and made again (StoredVm).
+        return StoredVm.fresh(new StoredVm.Slot<VirtualMachine>() {
+            @Override public VirtualMachine get() throws Exception { return vmm.get(NAME); }
+            @Override public void close(VirtualMachine v) throws Exception { v.close(); }
+            @Override public void delete() throws Exception { vmm.delete(NAME); }
+            @Override public VirtualMachine create() throws Exception { return vmm.create(NAME, config); }
+        }, (message, cause) -> Log.w(TAG, message + ": " + printable(causes(cause))));
     }
 
     private VirtualMachineCallback callbacks(final int generation) {
@@ -217,14 +309,20 @@ final class GuestVm implements Decoder.Vm {
             @Override public void onPayloadReady(VirtualMachine v) {}
             @Override public void onPayloadFinished(VirtualMachine v, int exitCode) {}
             @Override public void onError(VirtualMachine v, int errorCode, String message) {
-                String error = printable("VM error " + errorCode + ": " + message);
-                mRuns.error(generation, error);
-                Log.e(TAG, "VM start " + generation + ": " + error);
+                mRuns.error(generation, "VM error");
+                try {
+                    String error = printable("VM error " + errorCode + ": " + message);
+                    mRuns.detail(generation, error);
+                    Log.e(TAG, "VM start " + generation + ": " + error);
+                } catch (Throwable ignored) {}
             }
             @Override public void onStopped(VirtualMachine v, int reason) {
-                // Publish termination before logging, which can fail while memory is scarce.
-                mRuns.ended(generation, null);
-                Log.w(TAG, "VM start " + generation + " stopped, reason " + reason);
+                // Only the privileged per-instance receipt can confirm, regardless of callback numbering.
+                LifecycleOutcome observation = outcome(v);
+                mRuns.observe(generation, observation);
+                if (observation == LifecycleOutcome.UNKNOWN) mRuns.error(generation, "VM termination unknown");
+                try { LifecycleFaults.at("callback-log"); Log.w(TAG, "VM start " + generation + " stopped, reason " + reason); }
+                catch (Throwable ignored) {}
             }
         };
     }
@@ -240,6 +338,10 @@ final class GuestVm implements Decoder.Vm {
         Class<?> partitionClass = Class.forName(p + "$Partition");
         Object b = builderClass.getConstructor().newInstance();
         builderClass.getMethod("setName", String.class).invoke(b, NAME);
+        String[] startupFault = DebugBuild.startupFaultParams();
+        for (String parameter : startupFault) {
+            builderClass.getMethod("addParam", String.class).invoke(b, parameter);
+        }
         builderClass.getMethod("setKernelPath", String.class).invoke(b, kernel.getPath());
         builderClass.getMethod("setInitrdPath", String.class).invoke(b, initrd.getPath());
         // A protected raw VM needs an instance partition. The framework creates and initialises instance.img in the

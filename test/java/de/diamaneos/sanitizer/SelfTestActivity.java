@@ -502,9 +502,8 @@ public class SelfTestActivity extends Activity {
     }
 
     /**
-     * The test VM's size: 68 MiB (17408 pages) is the most the hypervisor never refuses for scattered memory (with the
-     * firmware region and the bounce buffers at most 20000 pieces), and the least the VM program serves at. One test VM
-     * at a time, next to the decode service's VM and a card's: never more than the hypervisor's three.
+     * The test VM's size is 68 MiB, the least the VM program serves at. The exact platform test helper has its own
+     * VM manager on debuggable builds and uses the existing pool and ordinary block route. One test VM at a time.
      */
     private static final long TEST_VM_MIB = 68;
 

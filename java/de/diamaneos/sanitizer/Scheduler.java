@@ -35,6 +35,9 @@ import java.util.function.Predicate;
 final class Scheduler {
     // Host checks only: a fault while removing an unused lane entry after dequeue.
     static volatile Runnable sCleanupForTest;
+    static volatile java.util.function.Consumer<Job> sFinishedForTest;
+    static volatile java.util.function.BiConsumer<Job, Scheduler> sAcceptedForTest;
+    static volatile java.util.function.Consumer<Job> sClaimedForTest;
     // Host checks only: a fault before each fallible admission step.
     static volatile java.util.function.IntConsumer sAdmissionForTest;
     private static void admission(int point) {
@@ -79,6 +82,8 @@ final class Scheduler {
         synchronized boolean finish() {
             mDone = true;
             notifyAll();
+            java.util.function.Consumer<Job> observer = sFinishedForTest;
+            if (observer != null) try { observer.accept(this); } catch (Throwable ignored) {}
             return !mAbandoned;
         }
 
@@ -125,6 +130,7 @@ final class Scheduler {
 
     /** True transfers the job to this queue. Every throwing or false return leaves it with the submitter. */
     synchronized boolean offer(Job job) {
+        LifecycleFaults.at("queue-admit");
         admission(0);
         if (mTotal >= MAX_TOTAL) return false;
         int lane = 0;
@@ -145,6 +151,8 @@ final class Scheduler {
         mTurns[free] = turn >= 0 ? turn : ++mRotation;
         mJobs[free] = job;
         mTotal++;
+        java.util.function.BiConsumer<Job, Scheduler> observer = sAcceptedForTest;
+        if (observer != null) try { observer.accept(job, this); } catch (Throwable ignored) {}
         notifyAll();
         return true;
     }
@@ -179,6 +187,7 @@ final class Scheduler {
 
     /** An observational snapshot. Allocation failure leaves the live queue unchanged. */
     synchronized List<Job> queued() {
+        LifecycleFaults.at("queue-snapshot");
         List<Job> all = new ArrayList<>(mTotal);
         for (Job job : mJobs) if (job != null) all.add(job);
         return all;
@@ -199,6 +208,8 @@ final class Scheduler {
         if (claim != null) claim.accept(job);
         mJobs[best] = null;
         mTotal--;
+        java.util.function.Consumer<Job> observer = sClaimedForTest;
+        if (observer != null) try { observer.accept(job); } catch (Throwable ignored) {}
         long turn = ++mRotation;
         for (int i = 0; i < MAX_TOTAL; i++) {
             Job other = mJobs[i];

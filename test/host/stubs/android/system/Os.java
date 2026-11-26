@@ -27,12 +27,17 @@ import java.util.WeakHashMap;
 public final class Os {
     private Os() {}
 
+    public interface WriteObserver { void wrote(byte[] bytes, int offset, int length); }
+
     /** A made-up open file: what every descriptor of it shares. */
     public static final class File {
         final byte[] data;
         final boolean regular;
         public long position;
         public volatile boolean statFails;
+        public int seals;
+        public volatile Runnable beforeRead;
+        public volatile WriteObserver afterWrite;
 
         File(byte[] data, boolean regular) {
             this.data = data;
@@ -103,6 +108,8 @@ public final class Os {
     public static int read(FileDescriptor fd, byte[] b, int off, int len)
             throws ErrnoException, java.io.InterruptedIOException {
         File f = of(fd, "read");
+        Runnable hook = f.beforeRead;
+        if (hook != null) hook.run();
         synchronized (f) {
             if (f.position >= f.data.length) return 0;
             int n = (int) Math.min(len, f.data.length - f.position);
@@ -114,7 +121,9 @@ public final class Os {
 
     public static int write(FileDescriptor fd, byte[] b, int off, int len)
             throws ErrnoException, java.io.InterruptedIOException {
-        of(fd, "write");
+        File f = of(fd, "write");
+        WriteObserver observer = f.afterWrite;
+        if (observer != null) observer.wrote(b, off, len);
         return len;
     }
 
@@ -124,7 +133,7 @@ public final class Os {
     }
 
     public static int fcntlInt(FileDescriptor fd, int cmd, int arg) throws ErrnoException {
-        of(fd, "fcntl");
-        return 0;
+        File f = of(fd, "fcntl");
+        return cmd == 1034 ? f.seals : 0;
     }
 }

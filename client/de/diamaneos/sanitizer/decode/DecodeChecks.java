@@ -49,10 +49,15 @@ public final class DecodeChecks {
 
     public static String check(ImageInfo i) {
         if (i == null || !status(i.status)) return "status";
+        if (i.sourceError != 0 && !(i.status == IDecodeService.STATUS_INVALID && i.sourceError == 2)) {
+            return "sourceError";
+        }
+        if (i.plainJpegHeader && (i.status != IDecodeService.STATUS_OK || i.format != IDecodeService.FORMAT_JPEG
+                || i.bitDepth != 8 || i.hasAlpha || i.sourceError != 0)) return "plainJpegHeader";
         if (i.status != IDecodeService.STATUS_OK) return null;
         if (!format(i.format)) return "format";
         if (!size(i.width, i.height, IDecodeService.MAX_DIMENSION, IDecodeService.MAX_DIMENSION)) return "size";
-        if (!isColorSpace(i.colorSpace)) return "colorSpace";
+        if (!isColorSpace(i.colorSpace, i.colorDescription)) return "colorSpace";
         if (i.animated && !mayBeAnimated(i.format)) return "animated";
         if (!isBitDepth(i.bitDepth)) return "bitDepth";
         return null;
@@ -60,10 +65,22 @@ public final class DecodeChecks {
 
     /** maxWidth x maxHeight is the box as shown: turned by 90 or 270 degrees, the stored image fits it turned. */
     public static String check(Thumbnail t, int maxWidth, int maxHeight) {
+        return check(t, maxWidth, maxHeight, false);
+    }
+
+    public static String check(Thumbnail t, int maxWidth, int maxHeight, boolean gainmapOnly) {
         if (t == null || !status(t.status)) return "status";
-        if (t.status != IDecodeService.STATUS_OK) return null;
+        if (t.sourceError != 0 && t.sourceError != 2 && t.sourceError != 3) return "sourceError";
+        if (t.status != IDecodeService.STATUS_OK) return t.sourceError == 0 ? null : "sourceError";
+        if (t.gainmapOnly != gainmapOnly) return "reply mode";
+        if (t.gainmapMono && !gainmapOnly) return "grey gain mode";
+        if (gainmapOnly && (t.rotation != 0 || t.mirrored || t.pixelFormat != 0
+                || t.gainmapWidth != 0 || t.gainmapHeight != 0 || t.sourceError != 0
+                || t.colorSpace != IDecodeService.COLOR_SPACE_SRGB)) return "gain pixels";
         final int pixelBytes = bytesPerPixel(t.pixelFormat);
         if (pixelBytes == 0) return "pixelFormat";
+        if ((t.pixelFormat & 2) != 0 && (t.rotation != 0 || t.mirrored
+                || t.gainmapWidth != 0 || t.gainmapHeight != 0)) return "straight geometry";
         boolean turned = t.rotation == 90 || t.rotation == 270;
         if (!turned && t.rotation != 0 && t.rotation != 180) return "rotation";
         if (!size(t.width, t.height, turned ? maxHeight : maxWidth, turned ? maxWidth : maxHeight)) return "size";
@@ -73,7 +90,7 @@ public final class DecodeChecks {
             return "stripeRows";
         }
         if (t.handle == 0) return "handle";
-        if (!isColorSpace(t.colorSpace)) {
+        if (!isColorSpace(t.colorSpace, t.colorDescription)) {
             return "colorSpace";
         }
         if (t.gainmapWidth == 0 && t.gainmapHeight == 0) {
@@ -153,7 +170,7 @@ public final class DecodeChecks {
         for (int d : f.durations) {
             if (d < 0 || d > IDecodeService.MAX_FRAME_MILLIS) return "duration";
         }
-        if (!isColorSpace(f.colorSpace)) {
+        if (!isColorSpace(f.colorSpace, f.colorDescription)) {
             return "colorSpace";
         }
         long rows = (long) f.frameCount * f.height;
@@ -163,6 +180,56 @@ public final class DecodeChecks {
         }
         if (f.handle == 0) return "handle";
         return null;
+    }
+
+    /**
+     * As above for a request of the window frameWindow from firstFrame (0, 0: every frame): the first frame echoed,
+     * the animation's count within MAX_FRAMES, and exactly the frames framesWindowCount gives.
+     */
+    public static String check(Frames f, int maxWidth, int maxHeight, int firstFrame, int frameWindow) {
+        return check(f, maxWidth, maxHeight, firstFrame, frameWindow, 0);
+    }
+
+    /**
+     * As above with frameBand (a band's top row + 1, 0 for whole frames): one frame, the whole frame's height within
+     * the box, exactly the band's rows from that top.
+     */
+    public static String check(Frames f, int maxWidth, int maxHeight, int firstFrame, int frameWindow, int frameBand) {
+        final String broken = check(f, maxWidth, maxHeight);
+        if (broken != null || f.status != IDecodeService.STATUS_OK) return broken;
+        if (frameWindow == 0) {
+            return f.firstFrame == 0 && f.totalFrames == 0 && f.frameHeight == 0 && frameBand == 0 ? null
+                    : "frame window";
+        }
+        if (f.firstFrame != firstFrame || f.totalFrames < 1 || f.totalFrames > IDecodeService.MAX_TIMELINE_FRAMES
+                || firstFrame >= f.totalFrames) {
+            return "frame window";
+        }
+        if (frameBand != 0) {
+            final int top = frameBand - 1;
+            return frameWindow == 1 && f.frameCount == 1 && f.frameHeight >= 1 && f.frameHeight <= maxHeight
+                    && top < f.frameHeight && f.height == Math.min(framesBandRows(f.width), f.frameHeight - top)
+                    ? null : "frame band";
+        }
+        if (f.frameHeight != 0) return "frame band";
+        final int descriptionBytes = f.colorSpace == IDecodeService.COLOR_SPACE_CUSTOM ? 64 : 0;
+        return f.frameCount == framesWindowCount(firstFrame, frameWindow, f.totalFrames,
+                (long) f.width * f.height * 4, descriptionBytes) ? null : "window frame count";
+    }
+
+    /** The rows a frame band of this width holds: its pixels, headers and a colour description fit MAX_FRAMES_BYTES. */
+    public static int framesBandRows(int width) {
+        return width < 1 ? 0 : Math.max(1, (IDecodeService.MAX_FRAMES_BYTES - 16 - 4 - 64) / 4 / width);
+    }
+
+    /** The frames a window holds: the window, at most the frames left, at most what fits MAX_FRAMES_BYTES. */
+    public static int framesWindowCount(int first, int window, int total, long frameBytes, int descriptionBytes) {
+        if (first < 0 || first >= total || window < 1
+                || descriptionBytes + 12 + 4 + frameBytes > IDecodeService.MAX_FRAMES_BYTES) {
+            return 0;
+        }
+        return (int) Math.min(Math.min(window, total - first),
+                (IDecodeService.MAX_FRAMES_BYTES - descriptionBytes - 12) / (4 + frameBytes));
     }
 
     /** Stripe index of f's tall image: exactly its rows, premultiplied (no colour channel above alpha). */
@@ -183,17 +250,48 @@ public final class DecodeChecks {
 
     /** The android.graphics.ColorSpace checked frames are built in. */
     public static android.graphics.ColorSpace colorSpaceOf(Frames f) {
-        return colorSpaceOf(f.colorSpace);
+        return colorSpaceOf(f.colorSpace, f.colorDescription);
     }
 
     /** The android.graphics.ColorSpace a checked thumbnail's Bitmap is built in. */
     public static android.graphics.ColorSpace colorSpaceOf(Thumbnail t) {
-        return colorSpaceOf(t.colorSpace);
+        return colorSpaceOf(t.colorSpace, t.colorDescription);
     }
 
     /** Only the complete named colour tag set is accepted. */
     public static boolean isColorSpace(int value) {
         return value >= IDecodeService.COLOR_SPACE_SRGB && value <= IDecodeService.COLOR_SPACE_LINEAR_SRGB;
+    }
+
+    /** A custom tag requires exactly the checked matrix and transfer values. */
+    public static boolean isColorSpace(int value, float[] description) {
+        return value == IDecodeService.COLOR_SPACE_CUSTOM ? isColorDescription(description)
+                : isColorSpace(value) && (description == null || description.length == 0);
+    }
+
+    public static boolean isColorDescription(float[] p) {
+        if (p == null || p.length != 16) return false;
+        for (float value : p) if (!Float.isFinite(value) || Math.abs(value) > 65536.0f) return false;
+        final double det = (double)p[0] * ((double)p[4]*p[8] - (double)p[7]*p[5])
+                - (double)p[3] * ((double)p[1]*p[8] - (double)p[7]*p[2])
+                + (double)p[6] * ((double)p[1]*p[5] - (double)p[4]*p[2]);
+        if (!Double.isFinite(det) || Math.abs(det) < 1e-12) return false;
+        for (int i=0; i<9; i+=3) if (Math.abs((double)p[i]+p[i+1]+p[i+2]) < 1e-12) return false;
+        final double a=p[9], c=p[11], d=p[12], g=p[15];
+        return d >= 0 && d <= 1.00000011920928955078125 && a >= 0 && c >= 0 && g >= 0
+                && !(d == 0 && (a == 0 || g == 0)) && !(d >= 1 && c == 0)
+                && !((a == 0 || g == 0) && c == 0) && p[9]*p[12]+p[10] >= 0;
+    }
+
+    /** Build only from checked scalar values produced inside the VM. */
+    public static android.graphics.ColorSpace colorSpaceOf(int value, float[] description) {
+        if (!isColorSpace(value, description)) throw new IllegalArgumentException("unchecked colour description");
+        if (value != IDecodeService.COLOR_SPACE_CUSTOM) return colorSpaceOf(value);
+        final float[] xyz = java.util.Arrays.copyOf(description, 9);
+        final android.graphics.ColorSpace.Rgb.TransferParameters transfer = new android.graphics.ColorSpace.Rgb.TransferParameters(
+                description[9], description[10], description[11], description[12], description[13], description[14], description[15]);
+        final android.graphics.ColorSpace matched = android.graphics.ColorSpace.match(xyz, transfer);
+        return matched != null ? matched : new android.graphics.ColorSpace.Rgb("Unknown", xyz, transfer);
     }
 
     /** Build a colour space only after checking its scalar tag. */
@@ -215,8 +313,10 @@ public final class DecodeChecks {
 
     /** Bytes per pixel only for the complete explicit storage format set, zero for an unknown value. */
     public static int bytesPerPixel(int format) {
-        if (format == IDecodeService.PIXEL_FORMAT_RGBA_8888) return 4;
-        if (format == IDecodeService.PIXEL_FORMAT_RGBA_F16) return 8;
+        if (format == IDecodeService.PIXEL_FORMAT_RGBA_8888
+                || format == IDecodeService.PIXEL_FORMAT_STRAIGHT_RGBA_8888) return 4;
+        if (format == IDecodeService.PIXEL_FORMAT_RGBA_F16
+                || format == IDecodeService.PIXEL_FORMAT_STRAIGHT_RGBA_F16) return 8;
         return 0;
     }
 
@@ -244,12 +344,16 @@ public final class DecodeChecks {
                 if (alpha > 0x3c00) return "half alpha";
                 for (int channel = 0; channel < 3; channel++) {
                     final int value = halfAt(stripe, i + channel * 2);
-                    if (value > alpha) return "half colour above alpha";
+                    if (value > ((t.pixelFormat & 2) != 0 ? 0x3c00 : alpha)) return "half colour above alpha";
                 }
             }
-        } else {
+        } else if ((t.pixelFormat & 2) == 0) {
             for (int i = 0; i < stripe.length; i += 4) {
                 int alpha = stripe[i + 3] & 255;
+                if (t.gainmapOnly && alpha != 255) return "gain pixels alpha";
+                if (t.gainmapMono && (stripe[i] != stripe[i + 1] || stripe[i] != stripe[i + 2])) {
+                    return "grey gain pixels";
+                }
                 if ((stripe[i] & 255) > alpha || (stripe[i + 1] & 255) > alpha || (stripe[i + 2] & 255) > alpha) {
                     return "colour above alpha";
                 }

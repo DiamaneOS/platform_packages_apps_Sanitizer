@@ -102,7 +102,7 @@ final class CleanupChecks {
         long held = d.held();
         long lane = d.laneHeld("0/a");
         check("cleanup: a ledger fault in a request's final cleanup keeps the lane and the ledger whole",
-                !armed.get() && st[0] == GuestLink.OK && took[0] < 2000 && st[1] == GuestLink.OK && held == lane,
+                !armed.get() && st[0] == GuestLink.OK && took[0] < 2000 && st[1] == GuestLink.OK && held == 0 && lane == 0,
                 "statuses " + java.util.Arrays.toString(st) + ", answered in " + java.util.Arrays.toString(took)
                         + " ms, held " + held + ", the lane's share " + lane);
     }

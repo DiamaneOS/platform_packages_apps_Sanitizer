@@ -16,127 +16,214 @@
 
 package de.diamaneos.sanitizer;
 
+import android.os.SystemClock;
+import android.system.virtualmachine.VirtualMachine.LifecycleOutcome;
+
 /**
- * The decoder VM's starts (GuestVm), each with its own number, and how each one ended. An end is recorded for the
- * start it belongs to, in one step under this record's own lock: a late callback of an earlier start can never mark a
- * later one stopped, and whether the current start runs is read from the same record. The lock is never held while
- * the VM is started, stopped or connected to, so a callback never waits for those.
+ * One generation under this record's monitor, independent of platform and scheduler locks.
+ * ENDED -> STARTING requires its predecessor confirmed. The acquiring lane holds GuestVm through run.
+ * STARTING -> RUNNING is a successful run return, unless a callback already changed the state.
+ * STARTING/RUNNING/SWITCHING -> SWITCHING is a scheduler decision under mUsers, gating new work.
+ * Any unconfirmed state -> FAILED records an error without proving exit. STOPPING can fail or repeat.
+ * A lane claims paced recovery before inspection, link retirement or stop. Scheduler switches drain first,
+ * direct request/link recovery can stop with a request in flight. No platform call holds this monitor.
+ * Only the typed per-instance NEVER_LAUNCHED or CHILD_EXIT_OBSERVED receipt permits ENDED. Callback reasons,
+ * status, stop and close cannot supply that evidence. Old and duplicate callbacks stay generation-scoped.
+ * The first confirmed end wakes a retry immediately. Failed retirement still paces at 200 to 2000 ms.
+ * Callbacks take only this monitor after querying the platform, never GuestVm or mUsers.
+ * Queues own accepted jobs until worker claim, onward transfer commits atomically. Terminal cleanup returns
+ * input, source, turn and reply custody exactly once. Missing evidence retains the instance and the user gate,
+ * while expiring callers clean up when workers progress. The 64-slot reason history is not gate authority.
  */
 final class VmRuns {
-    private int mCurrent; // the current start's number, 0 before the first
-    private int mEnded; // every start up to this one ended
-    private String mLastError = ""; // why the current start failed or ended, "" while none
-    // How each of the last KEPT starts ended, recorded once per start: the first of ASKED (this service stopped it)
-    // and ON_ITS_OWN (it crashed, its kernel panicked) stays. A late callback of one start never touches another's.
+    enum State { STARTING, RUNNING, SWITCHING, STOPPING, ENDED, FAILED }
+    private State mState = State.ENDED;
+    private int mCurrent;
+    private int mEnded;
+    private String mLastError = "";
+    private boolean mStarted, mRecoveryActive, mRecoveryPending;
+    private long mFirstBlockedAt = -1;
+    private String mBlockedReason = "";
+    private LifecycleOutcome mOutcome = LifecycleOutcome.DEFINITELY_NEVER_LAUNCHED;
+    static final long RETRY_MIN = 200, RETRY_MAX = 2000;
+    private long mRetryAt, mRetryDelay = RETRY_MIN;
     private static final int KEPT = 64;
-    private static final byte ASKED = 1;
-    private static final byte ON_ITS_OWN = 2;
-    private final int[] mStart = new int[KEPT]; // the start a slot records
-    private final byte[] mHow = new byte[KEPT]; // and how it ended, 0 while not told
-
-    // Host checks only: runs in ended() before the end is recorded (where an earlier version read the current start
-    // and wrote a shared flag in two steps).
+    private static final byte ASKED = 1, ON_ITS_OWN = 2, NEVER_LAUNCHED = 3;
+    private final int[] mStart = new int[KEPT];
+    private final byte[] mHow = new byte[KEPT];
     static volatile Runnable sBeforeEndForTest;
 
-    /** A new start: its number. Every earlier start counts as ended from now on. */
     synchronized int begin() {
-        mEnded = mCurrent;
+        if (mCurrent > mEnded) throw new IllegalStateException("previous generation is not ended");
         mCurrent++;
+        mState = State.STARTING;
         mLastError = "";
+        mStarted = false;
+        mRecoveryActive = mRecoveryPending = false;
+        mFirstBlockedAt = -1;
+        mBlockedReason = "";
+        mOutcome = LifecycleOutcome.UNKNOWN;
+        mRetryAt = 0;
+        mRetryDelay = RETRY_MIN;
         mStart[mCurrent % KEPT] = mCurrent;
         mHow[mCurrent % KEPT] = 0;
-        notifyAll();
         return mCurrent;
     }
 
-    // With this held: records how that start ended, unless it was told already or the start is too old to keep.
-    private void record(int start, byte how) {
-        int i = start % KEPT;
-        if (start <= 0 || mStart[i] != start || mHow[i] != 0) return;
-        mHow[i] = how;
+    synchronized void started(int start) {
+        if (start != mCurrent) return;
+        mStarted = true;
+        if (mState == State.STARTING) mState = State.RUNNING;
     }
 
-    // With this held: how that start ended, 0 while not told (or too old to know).
+    synchronized void switching(int start) {
+        if (start == mCurrent && running()) {
+            mState = State.SWITCHING;
+            blocked("scheduler switch pending");
+        }
+    }
+
+    synchronized boolean startSucceeded(int start) { return start == mCurrent && mStarted; }
+
+    synchronized State state() { return mState; }
+    synchronized int current() { return mCurrent; }
+    synchronized boolean running() {
+        return mCurrent > mEnded && (mState == State.STARTING || mState == State.RUNNING
+                || mState == State.SWITCHING);
+    }
+    synchronized boolean running(int start) { return start == mCurrent && running(); }
+    synchronized boolean confirmed(int start) { return start > 0 && start <= mEnded; }
+
+    private void record(int start, byte how) {
+        int i = start % KEPT;
+        if (start > 0 && mStart[i] == start && mHow[i] == 0) mHow[i] = how;
+    }
     private byte how(int start) {
         int i = start % KEPT;
         return start > 0 && mStart[i] == start ? mHow[i] : 0;
     }
 
-    synchronized int current() {
-        return mCurrent;
+    /** Every teardown entry, including link startup failure, shares this generation's single attempt schedule. */
+    synchronized boolean claimRecovery(int start, long now) {
+        if (start != mCurrent || now < mRetryAt) return false;
+        mRecoveryActive = mRecoveryPending = true;
+        blocked(confirmed(start) ? "host retirement pending" : "VM recovery pending");
+        mRetryAt = now + mRetryDelay;
+        mRetryDelay = Math.min(mRetryDelay * 2, RETRY_MAX);
+        return true;
     }
 
-    /** Whether the current start runs: begun and not ended. */
-    synchronized boolean running() {
-        return mCurrent > 0 && mEnded < mCurrent && how(mCurrent) == 0;
+    synchronized void recoveryReturned(int start) {
+        if (start == mCurrent) mRecoveryActive = false;
     }
 
-    /** Whether that start is the current one and runs. */
-    synchronized boolean running(int start) {
-        return start == mCurrent && mEnded < start && how(start) == 0;
+    synchronized void retired(int start) {
+        if (start != mCurrent) return;
+        mRecoveryPending = false;
+        mRetryAt = 0;
     }
 
-    /** This service requested a stop. It is no confirmation that teardown completed. */
+    synchronized long retryWait(int start, long now) {
+        return start != mCurrent ? 0 : Math.max(0, mRetryAt - now);
+    }
+
     synchronized void stopping() {
-        if (mCurrent == 0) return;
+        if (mCurrent == 0 || confirmed(mCurrent)) return;
+        blocked("guest teardown pending");
         record(mCurrent, ASKED);
+        mState = State.STOPPING;
         notifyAll();
     }
 
-    /** Only a successful platform stop or a stopped callback confirms teardown. */
-    synchronized boolean confirmed(int start) {
-        return start > 0 && mEnded >= start;
+    private void blocked(String reason) {
+        if (mFirstBlockedAt < 0) mFirstBlockedAt = SystemClock.uptimeMillis();
+        mBlockedReason = reason;
     }
 
-    /** An error callback makes a start unusable, but is no stopped callback. */
+    synchronized void startFailed(int start, LifecycleOutcome observation) {
+        if (start != mCurrent || confirmed(start)) return;
+        mState = State.FAILED;
+        mLastError = "VM start failed";
+        blocked("start outcome unknown");
+        observe(start, observation);
+        notifyAll();
+    }
+
+    synchronized void observe(int start, LifecycleOutcome outcome) {
+        if (start <= 0 || (outcome != LifecycleOutcome.DEFINITELY_NEVER_LAUNCHED
+                && outcome != LifecycleOutcome.CHILD_EXIT_OBSERVED)) return;
+        if (start == mCurrent) mOutcome = outcome;
+        if (outcome == LifecycleOutcome.DEFINITELY_NEVER_LAUNCHED) confirm(start, null, NEVER_LAUNCHED);
+        else if (outcome == LifecycleOutcome.CHILD_EXIT_OBSERVED) ended(start, null);
+    }
+
     synchronized void error(int start, String error) {
-        record(start, ON_ITS_OWN);
-        if (start == mCurrent) mLastError = error;
+        if (start != mCurrent || confirmed(start)) return;
+        mState = State.FAILED;
+        mLastError = error;
+        blocked(error);
         notifyAll();
     }
 
-    /**
-     * That start ended: a callback (an error or a stop) or a start that failed. error is the reason to keep for it,
-     * or null. On its own unless this service had stopped it. Nothing changes for any other start.
-     */
+    private void confirm(int start, String error, byte how) {
+        if (start <= 0 || start > mCurrent || confirmed(start)) return;
+        mEnded = Math.max(mEnded, start);
+        record(start, how);
+        if (start == mCurrent) {
+            mState = State.ENDED;
+            mRetryAt = 0;
+            if (error != null) mLastError = error;
+        }
+        notifyAll();
+    }
+
     void ended(int start, String error) {
-        Runnable hook = sBeforeEndForTest;
-        if (hook != null) hook.run();
-        synchronized (this) {
-            mEnded = Math.max(mEnded, start);
-            record(start, ON_ITS_OWN);
-            if (start == mCurrent && error != null) mLastError = error;
-            notifyAll();
+        try {
+            Runnable hook = sBeforeEndForTest;
+            if (hook != null) hook.run();
+        } finally {
+            synchronized (this) { confirm(start, error, ON_ITS_OWN); }
         }
     }
 
-    /** Why the current start failed or ended, as told, or "". */
-    synchronized String lastError() {
-        return mLastError;
+    synchronized void awaitEnd(int start, long millis) throws InterruptedException {
+        long until = System.nanoTime() + millis * 1000000L;
+        boolean endedAtEntry = confirmed(start);
+        while (start == mCurrent && (endedAtEntry || !confirmed(start))) {
+            long left = (until - System.nanoTime()) / 1000000L;
+            if (left <= 0) return;
+            wait(left);
+        }
     }
 
-    /** Sets why the current start cannot run (a test's hold). */
-    synchronized void error(String error) {
-        mLastError = error;
+    synchronized void detail(int start, String error) {
+        if (start == mCurrent) mLastError = error;
     }
 
-    /**
-     * Whether that start ended on its own (it crashed, its kernel panicked), not stopped by this service. Waits up to
-     * waitMillis for an end not told yet.
-     */
+    synchronized String diagnostics(long now) {
+        return "lifecycle generation=" + mCurrent + " state=" + mState + " outcome=" + mOutcome
+                + " blocked=" + (mCurrent > mEnded && mFirstBlockedAt >= 0 || mRecoveryPending)
+                + " first-blocked-uptime-ms=" + mFirstBlockedAt
+                + " reason=" + mBlockedReason
+                + " retry-status=" + (mRecoveryActive ? "in-progress" : mRecoveryPending
+                        ? now < mRetryAt ? "waiting" : "due" : "idle")
+                + " retry-in-ms=" + Math.max(0, mRetryAt - now)
+                + " next-delay-ms=" + mRetryDelay;
+    }
+
+    synchronized String lastError() { return mLastError; }
+    synchronized void error(String error) { mLastError = error; }
+
     synchronized boolean endedOnItsOwn(int start, long waitMillis) {
         long until = System.nanoTime() + waitMillis * 1000000L;
         for (;;) {
             byte how = how(start);
             if (how != 0) return how == ON_ITS_OWN;
+            if (start > 0 && mStart[start % KEPT] != start) return false;
             long left = (until - System.nanoTime()) / 1000000L;
             if (left <= 0) return false;
-            try {
-                wait(left);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return false;
-            }
+            try { wait(left); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
         }
     }
 }

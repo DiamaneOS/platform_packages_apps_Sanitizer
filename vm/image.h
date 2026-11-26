@@ -97,6 +97,7 @@ struct Gainmap {
     uint32_t w, h;
     float params[kGainParams];
 };
+bool jpeg_plain_header(const uint8_t* data, size_t size, bool iccValidated);
 bool gainmap_find(const uint8_t* file, size_t size, Gainmap* g);
 bool gainmap_params_ok(const float* params);
 extern uint32_t gRotation;
@@ -104,8 +105,10 @@ extern uint32_t gRotation;
 // Colour (color.cpp): a decoder hands over the file's profile before its first pixel row, scaler_push converts each
 // row, and the header carries the result's colour space (kColorSrgb or kColorDisplayP3).
 extern uint32_t gColorSpace;
+extern float gColorDescription[16];
 void color_reset();                                       // sRGB, nothing converted: each worker starts here
 void color_from_icc(const uint8_t* icc, size_t len);      // an ICC profile from the file (copied)
+void color_from_rgb_metadata(float gamma, const float* chromaticities);
 void color_from_cicp(uint32_t primaries, uint32_t transfer);  // HEIF and AVIF colr nclx values
 void color_adobe_rgb();  // a raw file's preview that piex finds in Adobe RGB, unless the JPEG has its own profile
 void color_apply(uint8_t* row, uint32_t w, bool premultiplied);
@@ -113,6 +116,7 @@ void color_warm_up();                                     // in the broker, befo
 // The image is mirrored left to right before its turn (EXIF 2, 4, 5, 7, HEIF imir): scaler_push reverses each row.
 extern bool gFlip;
 extern bool gWidePixels;
+extern bool gStraightPixels;
 void color_apply16(uint8_t* row, uint32_t w, bool premultiplied);
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -172,12 +176,14 @@ struct Scaler {
     uint8_t* out;
     Sink* sink;
     bool premultiplied;  // rows come premultiplied already (every colour clamped to its alpha)
+    bool independent = false;  // unassociated sampled AVIF filters RGB and alpha independently
 };
 
 bool scaler_init(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, Sink* sink);
+bool scaler_straight_webp(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, Sink* sink);
 // Region requests: the scaler and header for rows of iw x ih (the stored image, or the part a decoder cropped, scaled
 // by the decoder), after mapping gRegion's rect into them. False for a rect outside the image or a reply too large.
-bool region_output(Scaler* s, uint32_t iw, uint32_t ih, Sink* sink);
+bool region_output(Scaler* s, uint32_t iw, uint32_t ih, Sink* sink, bool straightScaling = false);
 // True once every row of the region has gone to the scaler: the decoder may stop.
 bool region_done();
 void scaler_free(Scaler* s);
@@ -187,11 +193,14 @@ bool scaler_done(const Scaler* s);
 // Animations (kOpFrames): a decoder calls frames_begin once with its canvas size, frame count and loop count, then
 // frames_put once per frame with the whole composed canvas as it is shown (straight RGBA unless premultiplied), which
 // is left unchanged. Every frame goes out at the same size, fitted into the box and scaled down further until all
-// frames fit kMaxFramesBytes.
+// frames fit kMaxFramesBytes. A window request (proto.h frames_window_count) sends only the window's frames, each at
+// the size one frame has in any window: a decoder still composes every frame before the window (frames_put passes
+// them over, frames_wanted tells a decoder that converts rows itself) and stops once frames_more is false.
 struct FramesOut {
-    uint32_t cw, ch, ow, oh, count, sent;
+    uint32_t cw, ch, ow, oh, count, sent;  // count: the frames sent, the window's or all
     uint8_t* row;
     Sink* sink;
+    uint32_t first, index;  // the window's first frame, the frames composed so far
 };
 struct FramesGuard {
     FramesOut out = {};
@@ -206,6 +215,12 @@ bool frames_put(FramesOut* f, const uint8_t* canvas, size_t stride, uint32_t dur
 bool frames_start(FramesOut* f, uint32_t durationMs, Scaler* scaler, bool premultiplied);
 bool frames_finish(FramesOut* f, Scaler* scaler);
 bool frames_done(FramesOut* f);  // every frame sent, the output flushed, the row freed
+bool frames_wanted(const FramesOut* f);  // the next frame is sent (else frames_skip passes it over)
+void frames_skip(FramesOut* f);
+bool frames_more(const FramesOut* f);  // frames are left to send
+void frames_seek(FramesOut* f, uint32_t frame);  // a decoder starts at this independent frame (at most the first)
+uint32_t frames_limit();   // the most frames an animation may have for this request
+uint32_t frames_target();  // the first frame the request sends: a decoder may start at an independent frame before it
 // The encoded delay, bounded for the wire. Each public player applies its own short-delay policy.
 uint32_t frame_millis(uint64_t ms);
 
@@ -215,7 +230,8 @@ bool frames_webp(const uint8_t*, size_t, uint32_t, uint32_t, Sink*);  // fmt_web
 bool frames_heif(const uint8_t*, size_t, uint32_t, uint32_t, Sink*);
 
 // Fits the image into the box, sends the header and sets up the scaler: the common start of every decoder's pixels.
-bool start_output(Scaler* s, uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, Sink* sink);
+bool start_output(Scaler* s, uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, Sink* sink,
+                  bool straightScaling = false);
 
 // ---------------------------------------------------------------------------------------------------------------
 // What a decoder reports besides success. Set by the decoder, read by the worker.
@@ -224,6 +240,7 @@ struct Outcome {
     uint32_t sourceError = 0;
     uint32_t bitDepth = 8;
     bool hasAlpha = true;
+    bool plainJpegHeader = false;
     bool animated;     // probe: more than one frame
     bool unsupported;  // a valid file of a kind the VM does not decode (answered UNSUPPORTED, not INVALID)
     bool jpegPreview;  // a raw file decoded as its JPEG preview: reported as a JPEG, as Skia's codec for it

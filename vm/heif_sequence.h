@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
+
 namespace decoder {
 
 struct FrameTable {
@@ -15,6 +17,7 @@ struct FrameTables {
     uint32_t count, timescale;
     bool wideChunks;
     FrameTable composition;
+    FrameTable sync;  // stss: the sync samples, absent when the track has none listed
 };
 
 struct FrameSample {
@@ -137,6 +140,36 @@ inline bool frame_order(FrameSample* samples, uint32_t count, uint32_t* order, u
         }
     }
     return true;
+}
+
+// Where a window whose first frame is `want` (a presentation index) can start decoding: the latest sync sample (stss,
+// 1-based sample numbers, ascending) presented at or before `want` from which decoding never presents an earlier
+// frame, and which `usable` accepts (an HEVC IDR). 0 without stss or with a malformed one: decoding from the first
+// sample is always right. order[p] is the sample presented at p (frame_order), position and lowest are scratch of
+// count entries.
+template <typename Usable>
+inline uint32_t frame_start(FrameTable sync, const uint32_t* order, uint32_t count, uint32_t want, uint32_t* position,
+                            uint32_t* lowest, Usable usable) {
+    uint32_t flags, entries;
+    if (sync.bytes == nullptr || count == 0 || !frame_word(sync, 0, &flags) || flags != 0 ||
+        !frame_word(sync, 4, &entries) || 8 + static_cast<uint64_t>(entries) * 4 != sync.size) return 0;
+    for (uint32_t p = 0; p < count; p++) {
+        if (order[p] >= count) return 0;
+        position[order[p]] = p;
+    }
+    // lowest[d]: the earliest presentation among the samples decoded from d on.
+    lowest[count - 1] = position[count - 1];
+    for (uint32_t d = count - 1; d-- > 0;) lowest[d] = std::min(position[d], lowest[d + 1]);
+    uint32_t best = 0, previous = 0;
+    for (uint32_t e = 0; e < entries; e++) {
+        uint32_t number = 0;
+        frame_word(sync, 8 + e * 4, &number);
+        if (number <= previous || number > count) return 0;
+        previous = number;
+        const uint32_t sample = number - 1, p = position[sample];
+        if (p <= want && p > best && lowest[sample] == p && usable(sample)) best = p;
+    }
+    return best;
 }
 
 inline bool frame_loops(uint64_t trackDuration, bool editSeen, bool repeating, uint64_t segment,

@@ -601,6 +601,9 @@ bool parse_trak(File* f, Span body, Track* t) {
         } else if (b.type == fourcc("stts")) {
             if (t->sequence.times.bytes != nullptr) return false;
             t->sequence.times = {b.body.p, static_cast<size_t>(b.body.n)};
+        } else if (b.type == fourcc("stss")) {
+            if (t->sequence.sync.bytes != nullptr) return false;
+            t->sequence.sync = {b.body.p, static_cast<size_t>(b.body.n)};
         } else if (b.type == fourcc("ctts")) {
             if (t->sequence.composition.bytes != nullptr) return false;
             t->sequence.composition = {b.body.p, static_cast<size_t>(b.body.n)};
@@ -951,6 +954,19 @@ bool parse_hvcc(Span body, Hvcc* h) {
 
 // The Annex B stream libhevc reads: the parameter sets from hvcC, then the sample's NAL units, each behind a start
 // code instead of its size field.
+// Whether an HEVC sample starts a coded video sequence on its own: its first picture NAL is an IDR (types 19, 20).
+bool hevc_idr(const Hvcc& h, Span sample) {
+    Reader s = {sample, 0, false};
+    while (s.at < sample.n) {
+        uint64_t len = s.un(h.lengthSize);
+        if (len < 2 || !s.has(len)) return false;
+        const uint32_t type = (sample.p[s.at] >> 1) & 0x3f;
+        if (type < 32) return type == 19 || type == 20;
+        s.at += len;
+    }
+    return false;
+}
+
 bool annexb(const Hvcc& h, Span sample, uint8_t** out, size_t* outLen) {
     // First pass: the size. Second pass: the copy.
     for (int pass = 0; pass < 2; pass++) {
@@ -1823,8 +1839,11 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
         color_from_cicp(c.nclx.primaries, c.nclx.transfer);
     }
     gRegion.mode = kRegionArea;  // a region: an area filter (the codec's own scaling is not Skia's sampling)
-    if (!start_output(&scaler, cr.w, cr.h, maxW, maxH, sink)) return false;
+    const bool straightScaling = c.codec == kAv1 && plan->hasAlpha && gOutcome.bitDepth > 8
+            && gWidePixels && gStraightPixels && gRegion.on && gRegion.sample > 1;
+    if (!start_output(&scaler, cr.w, cr.h, maxW, maxH, sink, straightScaling)) return false;
     scaler.premultiplied = plan->premultiplied;
+    scaler.independent = straightScaling && !plan->premultiplied;
     Coeffs k = {};
     bool alphaFull = true;
     for (uint32_t ty = 0; ty < c.rows; ty++) {
@@ -1939,7 +1958,7 @@ bool frames_heif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
         }
     }
     Layer colorLayer = {}, alphaLayer = {};
-    if (!layer_from_track(*track, &colorLayer) || track->samples == 0 || track->samples > kMaxFrames) return false;
+    if (!layer_from_track(*track, &colorLayer) || track->samples == 0 || track->samples > frames_limit()) return false;
     if (alpha != nullptr && (alpha->codec != track->codec || alpha->samples != track->samples ||
                             !layer_from_track(*alpha, &alphaLayer) || alpha->w != track->w || alpha->h != track->h)) {
         return false;
@@ -1993,7 +2012,40 @@ bool frames_heif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
     uint32_t loops = 0;
     if (!frame_loops(track->trackDuration, track->editSeen, track->repeating, track->segmentDuration, &loops) ||
         !frames_begin(&held.frames, track->w, track->h, track->samples, loops, maxW, maxH, sink)) return false;
-    for (uint32_t frame = 0; frame < track->samples; frame++) {
+    // A window starts at the latest usable sync sample at or before its first frame (frame_start): the samples from
+    // there are decoded, the frames before the window composed but not sent. The alpha track must start there too.
+    uint32_t start = 0;
+    const uint32_t want = frames_target();
+    if (want > 0) {
+        uint32_t* position = static_cast<uint32_t*>(arena_alloc(sizeof(uint32_t) * track->samples));
+        uint32_t* lowest = static_cast<uint32_t*>(arena_alloc(sizeof(uint32_t) * track->samples));
+        if (position != nullptr && lowest != nullptr) {
+            start = frame_start(track->sequence.sync, held.order, track->samples, want, position, lowest,
+                                [&](uint32_t s) {
+                                    return track->codec != kHevc ||
+                                           hevc_idr(colorLayer.hvcc, {file->data.p + held.colorSamples[s].offset,
+                                                                      held.colorSamples[s].size});
+                                });
+            if (start > 0 && alpha != nullptr &&
+                frame_start(alpha->sequence.sync, held.order, track->samples, start, position, lowest,
+                            [&](uint32_t s) {
+                                return alpha->codec != kHevc ||
+                                       hevc_idr(alphaLayer.hvcc, {file->data.p + held.alphaSamples[s].offset,
+                                                                  held.alphaSamples[s].size});
+                            }) != start) {
+                start = 0;
+            }
+        }
+        arena_free(position);
+        arena_free(lowest);
+    }
+    if (start > 0) {
+        frames_seek(&held.frames, start);
+        held.colorSequence.next = held.order[start];
+        held.alphaSequence.next = held.order[start];
+    }
+    uint32_t decoded = start;
+    for (uint32_t frame = start; frame < track->samples && frames_more(&held.frames); frame++, decoded++) {
         uint32_t sampleIndex = held.order[frame];
         const FrameSample& sample = held.colorSamples[sampleIndex];
         Pic color = {}, mask = {};
@@ -2015,6 +2067,11 @@ bool frames_heif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
                                 alphaLayer.config)) return false;
             }
         }
+        if (!frames_wanted(&held.frames)) {
+            // Before the window: decoded for the frames that refer to it, not converted or sent.
+            frames_skip(&held.frames);
+            continue;
+        }
         Nclx nclx = colorLayer.nclx.known ? colorLayer.nclx : color.stream;
         Coeffs coefficients = coeffs_for(nclx.known ? nclx.matrix : 2, nclx.known && nclx.full, color.mono);
         bool alphaFull = alpha == nullptr || (alphaLayer.nclx.known ? alphaLayer.nclx.full
@@ -2027,7 +2084,7 @@ bool frames_heif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
         }
         if (!frames_finish(&held.frames, &held.scaler)) return false;
     }
-    if (track->codec == kHevc) {
+    if (track->codec == kHevc && decoded == track->samples) {
         uint32_t index = 0;
         bool done = false;
         Pic extra = {};

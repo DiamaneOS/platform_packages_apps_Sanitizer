@@ -136,7 +136,7 @@ final class FdChannel implements GuestLink.Channel {
 
     // What a streamed file holds of the budget while it waits: the piece it is sent in.
     private static final int STREAM_RESERVE = 64 * 1024;
-    private static final int HASH_CHUNK = 256 * 1024;
+    private static final int HASH_CHUNK = STREAM_RESERVE;
     // Hash passes over large files run at most two at a time in the whole service, whatever the lanes, in the order
     // they asked (fair), so one lane cannot keep both.
     private static final java.util.concurrent.Semaphore HASHING = new java.util.concurrent.Semaphore(2, true);
@@ -168,13 +168,9 @@ final class FdChannel implements GuestLink.Channel {
     }
 
     /**
-     * A large regular JPEG or PNG on a local file system, as a source the decoder sends to the VM in pieces, never
-     * held whole. A regular file not at its start is refused (atStart). Its SHA-256 is read first (the cache key).
-     * UNREADABLE when its type cannot be told (fstat fails). Null when the file is not one to stream: not regular, not starting with a JPEG or PNG signature (only those
-     * decode as a stream, the rest is refused above maxBuffered without reading it), within maxBuffered (read into
-     * memory as before), above maxStreamed, or not on a device the mount table names as f2fs, ext4 or erofs (FUSE,
-     * removable media and anything unknown can stall a read without end, and the decoder thread must not). Runs on
-     * a reader thread, like readInput.
+     * A large regular source on a bounded local filesystem or a sealed memory file. It stays descriptor-backed,
+     * hashed before transport and checked again as it is sent. Unknown files and pipes keep the buffered reader.
+     * The descriptor must stand at its start and fit maxStreamed. Runs on the existing reader threads.
      */
     Input streamInput(long maxBuffered, long maxStreamed, long deadline, Decoder budget, String lane) {
         long size;
@@ -198,7 +194,7 @@ final class FdChannel implements GuestLink.Channel {
             unreadable.status = Input.UNREADABLE;
             return unreadable;
         }
-        if (size <= maxBuffered || size > maxStreamed || !onLocalDevice(dev) || !jpegOrPng()) return null;
+        if (size <= maxBuffered || size > maxStreamed || (!sealedInput() && !onLocalDevice(dev))) return null;
         Input in = new Input();
         if (!budget.reserve(lane, STREAM_RESERVE, Decoder.FOR_INPUT)) {
             in.status = Input.NO_MEMORY;
@@ -327,18 +323,16 @@ final class FdChannel implements GuestLink.Channel {
         }
     }
 
-    /** The file starts with a JPEG or PNG signature (pread, the position stays). */
-    private boolean jpegOrPng() {
-        byte[] b = new byte[8];
+    /** A sealed memory file cannot grow, shrink or change while its descriptor is transported. */
+    private boolean sealedInput() {
+        // Stable Linux fcntl.h values, also on system SDKs that expose no seal constants.
+        final int getSeals = 1034;
+        final int immutable = 2 | 4 | 8; // F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE
         try {
-            if (Os.pread(mFd, b, 0, 8, 0) != 8) return false;
-        } catch (ErrnoException | java.io.InterruptedIOException e) {
+            return (Os.fcntlInt(mFd, getSeals, 0) & immutable) == immutable;
+        } catch (ErrnoException e) {
             return false;
         }
-        boolean jpeg = (b[0] & 0xff) == 0xff && (b[1] & 0xff) == 0xd8 && (b[2] & 0xff) == 0xff;
-        boolean png = (b[0] & 0xff) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' && b[4] == '\r'
-                && b[5] == '\n' && b[6] == 0x1a && b[7] == '\n';
-        return jpeg || png;
     }
 
     /** The file's own device is in the mount table, as a local file system that cannot stall a read. */

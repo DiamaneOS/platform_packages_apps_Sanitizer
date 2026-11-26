@@ -75,6 +75,8 @@ extern "C" {
 }
 
 #include "image.h"
+#include "color_description.h"
+#include "png_color.h"
 #include "rgba16.h"
 #include "meta.h"
 #include "proto.h"
@@ -289,9 +291,12 @@ uint32_t le32(const uint8_t* b) {
 uint32_t gRotation = 0;
 bool gFlip = false;
 bool gWidePixels = false;
+bool gStraightPixels = false;
 
 uint32_t gGainW = 0, gGainH = 0;
 bool gGainPass = false;
+bool gGainPixels = false;
+bool gGainMono = false;  // the gain pixels being sent come from a greyscale gain image (kGainMono)
 
 #ifdef DECODER_TEST_HOOKS
 // Test builds: a thumbnail of a file that holds this text fails where its gain block starts, after the base pixels,
@@ -304,16 +309,28 @@ constexpr char kHookLargeOnSmall[] = "DiamaneOS test: large on the small lane";
 bool gHookLargeOnSmall = false;
 #endif
 
+bool sink_color_description(Sink* sink) {
+    if (gColorSpace != kColorCustom) return true;
+    if (!color_description_ok(gColorDescription)) return false;
+    uint8_t wire[kColorDescriptionBytes];
+    for (size_t i=0; i<kColorDescriptionFloats; ++i) {
+        uint32_t bits;
+        memcpy(&bits,gColorDescription+i,sizeof(bits));
+        put_le32(wire+4*i,bits);
+    }
+    return sink_put(sink,wire,sizeof(wire));
+}
+
 bool sink_header(Sink* s, uint32_t w, uint32_t h) {
-    if (gGainPass) return true;  // the gain block, sent before the gain map, is its header
+    if (gGainPass && !gGainPixels) return true;  // the gain block, sent before the gain map, is its header
     uint8_t hdr[28] = {'D', 'S', 'R', '4'};
     put_le32(hdr + 4, w);
     put_le32(hdr + 8, h);
-    put_le32(hdr + 12, gRotation | (gFlip && !gRegion.on ? kMirrored : 0));
-    put_le32(hdr + 16, gColorSpace | (gWidePixels ? kWidePixels : 0));
+    put_le32(hdr + 12, gRotation | (gFlip && !gRegion.on ? kMirrored : 0) | (gGainPixels && gGainMono ? kGainMono : 0));
+    put_le32(hdr + 16, gColorSpace | (gWidePixels ? kWidePixels : 0) | (gStraightPixels ? kStraightPixels : 0));
     put_le32(hdr + 20, gGainW);
     put_le32(hdr + 24, gGainH);
-    return sink_put(s, hdr, sizeof(hdr)) && sink_flush(s);
+    return sink_put(s, hdr, sizeof(hdr)) && sink_color_description(s) && sink_flush(s);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -339,10 +356,12 @@ void fit_box(uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, uint32_t* o
     *oh = static_cast<uint32_t>(h);
 }
 
-bool scaler_init(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, Sink* sink) {
+static bool scaler_init_impl(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, Sink* sink,
+                             bool straightScaling) {
     *s = {iw, ih, ow, oh, 0, 0, nullptr, nullptr, nullptr, sink, false};
     if (ow > iw || oh > ih || ow == 0 || oh == 0) return false;
     if (ow == iw && oh == ih) return true;
+    if (gStraightPixels && !straightScaling) return false;
     size_t n = static_cast<size_t>(ow) * 4;
     s->hrow = static_cast<uint64_t*>(arena_alloc(n * sizeof(uint64_t)));
     s->acc = static_cast<uint64_t*>(arena_alloc(n * sizeof(uint64_t)));
@@ -350,6 +369,14 @@ bool scaler_init(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, 
     if (s->hrow == nullptr || s->acc == nullptr || s->out == nullptr) return false;
     memset(s->acc, 0, n * sizeof(uint64_t));
     return true;
+}
+
+bool scaler_init(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, Sink* sink) {
+    return scaler_init_impl(s, iw, ih, ow, oh, sink, false);
+}
+
+bool scaler_straight_webp(Scaler* s, uint32_t iw, uint32_t ih, uint32_t ow, uint32_t oh, Sink* sink) {
+    return scaler_init_impl(s, iw, ih, ow, oh, sink, true);
 }
 
 void scaler_free(Scaler* s) {
@@ -379,7 +406,12 @@ bool scaler_emit(Scaler* s) {
     uint64_t d = static_cast<uint64_t>(s->iw) * s->ih;
     size_t n = static_cast<size_t>(s->ow) * 4;
     for (size_t i = 0; i < n; i++) {
-        const uint64_t value = (s->acc[i] + d / 2) / d;
+        uint64_t value = (s->acc[i] + d / 2) / d;
+        if (gStraightPixels && !s->independent && (i & 3) != 3) {
+            const uint64_t alpha = (s->acc[(i & ~size_t(3)) + 3] + d / 2) / d;
+            const uint64_t maximum = gWidePixels ? 65535 : 255;
+            value = alpha == 0 ? 0 : std::min(maximum, (value * maximum + alpha / 2) / alpha);
+        }
         if (gWidePixels) {
             store_wide16(s->out + i * 2, half_from_unorm16(static_cast<uint16_t>(value)));
         } else {
@@ -388,10 +420,23 @@ bool scaler_emit(Scaler* s) {
         s->acc[i] = 0;
     }
     s->p++;
-    return sink_put(s->sink, s->out, n * (gWidePixels ? 2 : 1));
+    return scaler_out(s, s->out, n * (gWidePixels ? 2 : 1));
 }
 
 RegionAsk gRegion = {};
+
+// A frame band (proto.h kFramesBandHeader): only the scaler's output rows first to end go to the sink.
+struct RowBand {
+    bool on;
+    uint32_t first, end;
+};
+RowBand gRowBand = {};
+
+static bool scaler_out(Scaler* s, const uint8_t* row, size_t bytes) {
+    const uint32_t y = s->p - 1;
+    if (gRowBand.on && (y < gRowBand.first || y >= gRowBand.end)) return true;
+    return sink_put(s->sink, row, bytes);
+}
 
 // Android's region decoder's pixels (SkSampledCodec, through BitmapRegionDecoder) in rows of iw x ih that are the
 // whole image scaled down by n: the rect from left / n and top / n, sampled_size(width, n) x sampled_size(height, n)
@@ -422,7 +467,7 @@ static bool region_points(RegionAsk& r, uint32_t iw, uint32_t ih, uint32_t fw, u
     return true;
 }
 
-bool region_output(Scaler* s, uint32_t iw, uint32_t ih, Sink* sink) {
+bool region_output(Scaler* s, uint32_t iw, uint32_t ih, Sink* sink, bool straightScaling) {
     RegionAsk& r = gRegion;
     uint32_t fw = r.fullW != 0 ? r.fullW : iw, fh = r.fullH != 0 ? r.fullH : ih;
     if (!region_args_ok(r.left, r.top, r.width, r.height, r.sample) || iw == 0 || ih == 0 || iw > fw || ih > fh ||
@@ -469,7 +514,7 @@ bool region_output(Scaler* s, uint32_t iw, uint32_t ih, Sink* sink) {
         return false;
     }
     uint32_t sw = r.mode == kRegionArea ? r.w : ow, sh = r.mode == kRegionArea ? r.h : oh;
-    return scaler_init(s, sw, sh, ow, oh, sink) && sink_header(sink, ow, oh);
+    return scaler_init_impl(s, sw, sh, ow, oh, sink, straightScaling) && sink_header(sink, ow, oh);
 }
 
 bool region_done() {
@@ -504,7 +549,21 @@ bool scaler_push(Scaler* s, uint8_t* row) {
             }
         }
     }
-    if (gWidePixels) {
+    if (gStraightPixels && (s->hrow == nullptr || s->independent)) {
+        if (s->premultiplied) {
+            for (uint32_t x = 0; x < s->iw; x++) {
+                uint8_t* pixel = row + static_cast<size_t>(x) * bytes;
+                const uint32_t alpha = gWidePixels ? load_wide16(pixel + 6) : pixel[3];
+                const uint32_t maximum = gWidePixels ? 65535 : 255;
+                for (uint32_t channel = 0; channel < 3; channel++) {
+                    uint32_t value = gWidePixels ? load_wide16(pixel + channel * 2) : pixel[channel];
+                    value = alpha == 0 ? 0 : std::min(maximum, (value * maximum + alpha / 2) / alpha);
+                    if (gWidePixels) store_wide16(pixel + channel * 2, static_cast<uint16_t>(value));
+                    else pixel[channel] = static_cast<uint8_t>(value);
+                }
+            }
+        }
+    } else if (gWidePixels) {
         for (uint32_t x = 0; x < s->iw; x++) {
             uint8_t* pixel = row + static_cast<size_t>(x) * 8;
             const uint16_t alpha = load_wide16(pixel + 6);
@@ -526,7 +585,7 @@ bool scaler_push(Scaler* s, uint8_t* row) {
                 store_half_pixel(pixel, pixel, true);
             }
         }
-        return sink_put(s->sink, row, static_cast<size_t>(s->iw) * bytes);
+        return scaler_out(s, row, static_cast<size_t>(s->iw) * bytes);
     }
     // Horizontal: each output column's weighted sum of the input pixels it covers.
     for (uint32_t o = 0; o < s->ow; o++) {
@@ -563,13 +622,52 @@ uint32_t frame_millis(uint64_t ms) {
     return static_cast<uint32_t>(std::min<uint64_t>(ms, kMaxFrameMillis));
 }
 
+// The window a kOpFrames request asks for (proto.h frames_window_count): arg2 and arg3, window 0 for every frame, and
+// a frame band's top row + 1 (arg4, 0 for whole frames).
+uint32_t gFramesFirst = 0, gFramesWindow = 0, gFramesBand = 0;
+
+uint32_t frames_limit() {
+    return gFramesWindow != 0 ? kMaxTimelineFrames : kMaxFrames;
+}
+
+uint32_t frames_target() {
+    return gFramesWindow != 0 ? gFramesFirst : 0;
+}
+
+void frames_seek(FramesOut* f, uint32_t frame) {
+    if (frame <= f->first) f->index = frame;
+}
+
 bool frames_begin(FramesOut* f, uint32_t cw, uint32_t ch, uint32_t count, uint32_t loops, uint32_t maxW,
                   uint32_t maxH, Sink* sink) {
-    *f = {cw, ch, 0, 0, count, 0, nullptr, sink};
-    if (cw == 0 || ch == 0 || count == 0 || count > kMaxFrames) return false;
+    *f = {cw, ch, 0, 0, count, 0, nullptr, sink, 0, 0};
+    if (cw == 0 || ch == 0 || count == 0 || count > frames_limit()) return false;
+    if (gFramesBand != 0) {
+        // A band of one frame at exactly min(box, canvas) per side, the frame's height told after the header.
+        f->ow = std::min(maxW, cw);
+        f->oh = std::min(maxH, ch);
+        const uint32_t top = gFramesBand - 1;
+        if (gFramesWindow != 1 || gFramesFirst >= count || top >= f->oh) return false;
+        gRowBand = {true, top, std::min<uint32_t>(f->oh, top + frames_band_rows(f->ow))};
+        f->first = gFramesFirst;
+        f->count = 1;
+        f->row = static_cast<uint8_t*>(arena_alloc(static_cast<size_t>(cw) * 4));
+        if (f->row == nullptr) return false;
+        uint8_t band[28] = {'D', 'S', 'F', '2'};
+        put_le32(band + 4, f->ow);
+        put_le32(band + 8, gRowBand.end - top);
+        put_le32(band + 12, count);
+        put_le32(band + 16, std::min<uint32_t>(loops, 65535));
+        put_le32(band + 20, gColorSpace);
+        put_le32(band + 24, f->oh);
+        return sink_put(sink, band, sizeof(band)) && sink_color_description(sink) && sink_flush(sink);
+    }
     fit_box(cw, ch, maxW, maxH, &f->ow, &f->oh);
-    // All frames within kMaxFramesBytes: the loop count, then per frame its duration and its pixels.
-    uint64_t perFrame = (kMaxFramesBytes - 4) / count - 4;
+    // All frames within kMaxFramesBytes: the loop count, then per frame its duration and its pixels. A window: one
+    // frame with the window's header, so the size is the same in every window.
+    const uint32_t descriptionBytes = gColorSpace == kColorCustom ? kColorDescriptionBytes : 0;
+    uint64_t perFrame = gFramesWindow != 0 ? kMaxFramesBytes - descriptionBytes - kFramesWindowHeader - 4
+                                           : (kMaxFramesBytes - 4 - descriptionBytes) / count - 4;
     while (static_cast<uint64_t>(f->ow) * f->oh * 4 > perFrame && (f->ow > 1 || f->oh > 1)) {
         double s = std::sqrt(static_cast<double>(perFrame) / (static_cast<double>(f->ow) * f->oh * 4));
         uint32_t w = std::max<uint32_t>(1, static_cast<uint32_t>(f->ow * s));
@@ -582,6 +680,12 @@ bool frames_begin(FramesOut* f, uint32_t cw, uint32_t ch, uint32_t count, uint32
         f->oh = h;
     }
     if (static_cast<uint64_t>(f->ow) * f->oh * 4 > perFrame) return false;
+    if (gFramesWindow != 0) {
+        f->first = gFramesFirst;
+        f->count = frames_window_count(gFramesFirst, gFramesWindow, count, static_cast<uint64_t>(f->ow) * f->oh * 4,
+                                       descriptionBytes);
+        if (f->count == 0) return false;
+    }
     f->row = static_cast<uint8_t*>(arena_alloc(static_cast<size_t>(cw) * 4));
     if (f->row == nullptr) return false;
     uint8_t hdr[24] = {'D', 'S', 'F', '1'};
@@ -590,11 +694,24 @@ bool frames_begin(FramesOut* f, uint32_t cw, uint32_t ch, uint32_t count, uint32
     put_le32(hdr + 12, count);
     put_le32(hdr + 16, std::min<uint32_t>(loops, 65535));
     put_le32(hdr + 20, gColorSpace);
-    return sink_put(sink, hdr, sizeof(hdr)) && sink_flush(sink);
+    return sink_put(sink, hdr, sizeof(hdr)) && sink_color_description(sink) && sink_flush(sink);
+}
+
+bool frames_wanted(const FramesOut* f) {
+    return f->index >= f->first && f->index - f->first < f->count;
+}
+
+void frames_skip(FramesOut* f) {
+    f->index++;
+}
+
+bool frames_more(const FramesOut* f) {
+    return f->index - f->first < f->count || f->index < f->first;
 }
 
 bool frames_start(FramesOut* f, uint32_t durationMs, Scaler* scaler, bool premultiplied) {
-    if (f->sent >= f->count) return false;
+    if (f->sent >= f->count || !frames_wanted(f)) return false;
+    f->index++;
     uint8_t d[4];
     put_le32(d, std::min(durationMs, kMaxFrameMillis));
     if (!sink_put(f->sink, d, sizeof(d))) return false;
@@ -612,6 +729,11 @@ bool frames_finish(FramesOut* f, Scaler* scaler) {
 }
 
 bool frames_put(FramesOut* f, const uint8_t* canvas, size_t stride, uint32_t durationMs, bool premultiplied) {
+    if (!frames_wanted(f)) {
+        // Before the window: composed by the decoder, neither scaled nor sent.
+        frames_skip(f);
+        return true;
+    }
     Scaler s = {};
     if (!frames_start(f, durationMs, &s, premultiplied)) {
         scaler_free(&s);
@@ -632,8 +754,9 @@ bool frames_done(FramesOut* f) {
     return f->sent == f->count && sink_flush(f->sink);
 }
 
-bool start_output(Scaler* s, uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, Sink* sink) {
-    if (gRegion.on) return region_output(s, iw, ih, sink);
+bool start_output(Scaler* s, uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, Sink* sink,
+                  bool straightScaling) {
+    if (gRegion.on) return region_output(s, iw, ih, sink, straightScaling);
     uint32_t ow, oh;
     fit_box(iw, ih, maxW, maxH, &ow, &oh);
     return scaler_init(s, iw, ih, ow, oh, sink) && sink_header(sink, ow, oh);
@@ -791,11 +914,7 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
     uint32_t w = png_get_image_width(png, info);
     uint32_t h = png_get_image_height(png, info);
     if (w == 0 || h == 0 || w > kMaxDimension || h > kMaxDimension) png_error(png, "size");
-    png_charp iccName = nullptr;
-    png_bytep icc = nullptr;
-    png_uint_32 iccLen = 0;
-    int iccType = 0;
-    if (png_get_iCCP(png, info, &iccName, &iccType, &icc, &iccLen) == PNG_INFO_iCCP) color_from_icc(icc, iccLen);
+    png_color(png, info);
     const int depth = png_get_bit_depth(png, info);
     const int color = png_get_color_type(png, info);
     gOutcome.bitDepth = static_cast<uint32_t>(depth);
@@ -1050,10 +1169,13 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
         jpeg_destroy_decompress(&cinfo);
         return false;
     }
+    if (gGainPixels) gGainMono = cinfo.jpeg_color_space == JCS_GRAYSCALE;
+    bool iccValidated = false;
     if (!gGainPass && cinfo.jpeg_color_space != JCS_CMYK && cinfo.jpeg_color_space != JCS_YCCK) {
         JOCTET* icc = nullptr;
         unsigned int iccLen = 0;
         if (jpeg_read_icc_profile(&cinfo, &icc, &iccLen)) {
+            iccValidated = true;
             color_from_icc(icc, iccLen);
             free(icc);
         }
@@ -1061,6 +1183,9 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
     gOutcome.hasAlpha = false;
     gOutcome.bitDepth = 8;
     if (headerOnly) {
+        gOutcome.plainJpegHeader = err.sourceError == 0 && in->fd < 0 && cinfo.data_precision == 8
+                && !cinfo.progressive_mode && (cinfo.num_components == 1 || cinfo.num_components == 3)
+                && jpeg_plain_header(in->pre, in->preLen, iccValidated);
         *outW = cinfo.image_width;
         *outH = cinfo.image_height;
         jpeg_destroy_decompress(&cinfo);
@@ -1243,6 +1368,8 @@ bool decode_jpeg(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
 }
 
 }  // namespace decoder
+
+#include "gain_pixels.h"
 
 namespace {
 
@@ -1751,7 +1878,12 @@ constexpr size_t kPrefixBytes = 1u << 20;
         data = pre;
         size = got;
     }
-    gWidePixels = request_pixel_format(rq) == 1;
+    gWidePixels = (request_pixel_format(rq) & 1) != 0;
+    gStraightPixels = (request_pixel_format(rq) & 2) != 0;
+    if (gStraightPixels && rq.op == kOpThumbnail && format != kFormatWebp) {
+        gOutcome.unsupported = true;
+        worker_exit(failed());
+    }
     if (gWidePixels && format != kFormatPng && format != kFormatAvif && format != kFormatHeif) {
         gOutcome.unsupported = true;
         worker_exit(failed());
@@ -1771,9 +1903,11 @@ constexpr size_t kPrefixBytes = 1u << 20;
         put_le32(msg + 8, w);
         put_le32(msg + 12, h);
         put_le32(msg + 16, (animated && may_be_animated(format) ? 1u : 0u) |
-                (gOutcome.bitDepth << kProbeDepthShift) | (gOutcome.hasAlpha ? kProbeAlpha : 0) | kProbeMetadata);
+                (gOutcome.bitDepth << kProbeDepthShift) | (gOutcome.hasAlpha ? kProbeAlpha : 0) | kProbeMetadata
+                | (format == kFormatJpeg && gOutcome.plainJpegHeader ? kProbePlainJpegHeader : 0));
         put_le32(msg + 20, gColorSpace);
-        worker_exit(write_all(0, msg, sizeof(msg)) ? kExitOk : kExitDecodeFailed);
+        if (!write_all(0,msg,sizeof(msg))) worker_exit(kExitDecodeFailed);
+        worker_exit(sink_color_description(&sink) && sink_flush(&sink) ? kExitOk : kExitDecodeFailed);
     }
     Meta* m = static_cast<Meta*>(arena_alloc(sizeof(Meta)));
     if (m == nullptr) worker_exit(kExitDecodeFailed);
@@ -1788,7 +1922,36 @@ constexpr size_t kPrefixBytes = 1u << 20;
             gOutcome.unsupported = true;
             worker_exit(failed());
         }
+        gFramesFirst = rq.arg2;
+        gFramesWindow = rq.arg3;
+        gFramesBand = rq.arg4;
         worker_exit(fn(data, size, rq.arg0, rq.arg1, &sink) ? kExitOk : failed());
+    }
+    if (rq.op == kOpGainmap) {
+        if (format != kFormatJpeg || in >= 0) {
+            gOutcome.unsupported = true;
+            worker_exit(failed());
+        }
+        uint32_t baseWidth = 0, baseHeight = 0;
+        if (!decode(0, 0, true, &baseWidth, &baseHeight)) worker_exit(failed());
+        if (gSmallLane && static_cast<uint64_t>(baseWidth) * baseHeight > kSmallPixels) {
+            worker_exit(kExitBigLane);
+        }
+        worker_exit(decode_gain_pixels(data, size, rq.arg0, rq.arg1, baseWidth, baseHeight, &sink)
+                    ? complete() : failed());
+    }
+    if (rq.op == kOpGainRegion) {
+        if (format != kFormatJpeg || in >= 0) {
+            gOutcome.unsupported = true;
+            worker_exit(failed());
+        }
+        uint32_t baseWidth = 0, baseHeight = 0;
+        if (!decode(0, 0, true, &baseWidth, &baseHeight)) worker_exit(failed());
+        if (gSmallLane && static_cast<uint64_t>(baseWidth) * baseHeight > kSmallPixels) {
+            worker_exit(kExitBigLane);
+        }
+        worker_exit(decode_gain_region(data, size, rq.arg0, rq.arg1, rq.arg2, rq.arg3, request_sample(rq), baseWidth,
+                                       baseHeight, &sink) ? complete() : failed());
     }
     if (rq.op == kOpRegion) {
         // A region of the stored image at full detail, never turned or mirrored (as Android's region decoder).
@@ -1810,6 +1973,10 @@ constexpr size_t kPrefixBytes = 1u << 20;
     read_metadata(data, size, format, m, &mirror);
     gRotation = m->orientation > 0 ? static_cast<uint32_t>(m->orientation) : 0;
     gFlip = mirror;
+    if (gStraightPixels) {
+        gRotation = 0;
+        gFlip = false;
+    }
     // The small lane decodes only what its header declares small: the rest goes to the big lane, decided here from
     // the file, never from the request.
     if (gSmallLane) {
@@ -2073,7 +2240,7 @@ bool partial_format(uint32_t format) {
 
 int32_t complete_pixels_status(Ended ended, uint32_t format, uint32_t operation) {
     if (ended == Ended::kClean) return kOk;
-    if (operation != kOpGainmap && partial_format(format)) {
+    if (operation != kOpGainmap && operation != kOpGainRegion && partial_format(format)) {
         if (ended == Ended::kIncomplete) return kIncomplete;
         if (ended == Ended::kMalformed) return kMalformed;
     }
@@ -2270,13 +2437,13 @@ bool opaque(const uint8_t* p, size_t n) {
     return true;
 }
 
-bool premultiplied_wide(const uint8_t* pixels, size_t length) {
+bool premultiplied_wide(const uint8_t* pixels, size_t length, bool straight = false) {
     if (length % 8 != 0) return false;
     for (size_t at = 0; at < length; at += 8) {
         const uint16_t alpha = load_wide16(pixels + at + 6);
         if (alpha > 0x3c00) return false;
         for (uint32_t component = 0; component < 3; component++) {
-            if (load_wide16(pixels + at + component * 2) > alpha) return false;
+            if (load_wide16(pixels + at + component * 2) > (straight ? 0x3c00 : alpha)) return false;
         }
     }
     return true;
@@ -2320,6 +2487,18 @@ bool retry_busy(Ended e, const Request& rq, uint32_t format, Worker* w) {
     return start_worker(rq, format, gRetryInput, rq.inputLen, false, w);
 }
 
+bool read_color_description(Worker* worker, uint32_t color, uint8_t* wire) {
+    if (color != kColorCustom) return true;
+    if (worker_read(worker,wire,kColorDescriptionBytes,worker->deadline,kIdleMs)
+            != static_cast<ssize_t>(kColorDescriptionBytes)) return false;
+    float values[kColorDescriptionFloats];
+    for (size_t i=0; i<kColorDescriptionFloats; ++i) {
+        const uint32_t bits=le32(wire+4*i);
+        memcpy(values+i,&bits,sizeof(bits));
+    }
+    return color_description_ok(values);
+}
+
 // An animation's frames (kOpFrames): the worker's header, checked, then the loop count, and per frame its duration
 // and its pixels, every one checked as it passes. A worker that fails or breaks a rule part way gets the rest of the
 // promised length as zeros and the trailer's verdict, as for a thumbnail.
@@ -2333,22 +2512,53 @@ bool serve_frames(int c, const Request& rq, uint32_t format, Worker* w) {
     }
     uint32_t fw = le32(hdr + 4), fh = le32(hdr + 8), count = le32(hdr + 12), loops = le32(hdr + 16);
     uint32_t cs = le32(hdr + 20);
+    // A band: the worker's header goes on with the frame's height, the band is exactly the rows from the asked top.
+    const bool band = rq.arg4 != 0;
+    uint32_t frameHeight = fh;
+    if (band) {
+        uint8_t more[4];
+        if (worker_read(w, more, sizeof(more), w->deadline, kIdleMs) != static_cast<ssize_t>(sizeof(more))) {
+            Ended e = end_worker(w, true);
+            return send_failure(c, status_of(e));
+        }
+        frameHeight = le32(more);
+    }
     uint64_t frame = static_cast<uint64_t>(fw) * fh * 4;
-    uint64_t total = 4 + static_cast<uint64_t>(count) * (4 + frame);
-    if (memcmp(hdr, "DSF1", 4) != 0 || fw == 0 || fh == 0 || fw > rq.arg0 || fh > rq.arg1 || count == 0 ||
-        count > kMaxFrames || loops > 65535 || !color_space_ok(cs) ||
+    const size_t descriptionBytes = cs == kColorCustom ? kColorDescriptionBytes : 0;
+    // A window: the frames frames_window_count gives for the request and the worker's total, never another count.
+    const bool windowed = rq.arg3 != 0;
+    const uint32_t limit = windowed ? kMaxTimelineFrames : kMaxFrames;
+    const uint32_t sent = !windowed || count > limit ? (windowed ? 0 : count)
+            : band ? (rq.arg2 < count ? 1 : 0)
+            : frames_window_count(rq.arg2, rq.arg3, count, frame, static_cast<uint32_t>(descriptionBytes));
+    const size_t headerBytes = band ? kFramesBandHeader : windowed ? kFramesWindowHeader : 4;
+    const uint32_t top = band ? rq.arg4 - 1 : 0;
+    const bool bandOk = !band || (memcmp(hdr, "DSF2", 4) == 0 && frameHeight >= 1 && frameHeight <= rq.arg1 &&
+                                  top < frameHeight && fh == std::min(frames_band_rows(fw), frameHeight - top));
+    uint64_t total = descriptionBytes + headerBytes + static_cast<uint64_t>(sent) * (4 + frame);
+    if ((memcmp(hdr, band ? "DSF2" : "DSF1", 4) != 0) || !bandOk || fw == 0 || fh == 0 || fw > rq.arg0 ||
+        fh > rq.arg1 || count == 0 || count > limit || sent == 0 || loops > 65535 || !color_space_ok(cs) ||
         total > kMaxFramesBytes) {
         end_worker(w, true);
         return send_failure(c, kInvalid);
     }
-    uint8_t loopBytes[4];
+    uint8_t description[kColorDescriptionBytes];
+    if (!read_color_description(w,cs,description)) {
+        end_worker(w,true);
+        return send_failure(c,kInvalid);
+    }
+    uint8_t loopBytes[kFramesBandHeader];
     put_le32(loopBytes, loops);
-    if (!send_reply(c, kOk, format, fw, fh, count, static_cast<uint32_t>(total), cs) ||
-        !write_all(c, loopBytes, sizeof(loopBytes))) {
+    put_le32(loopBytes + 4, rq.arg2);
+    put_le32(loopBytes + 8, count);
+    put_le32(loopBytes + 12, frameHeight);
+    const size_t loopLength = headerBytes;
+    if (!send_reply(c, kOk, format, fw, fh, sent, static_cast<uint32_t>(total), cs) ||
+        !write_all(c,description,descriptionBytes) || !write_all(c, loopBytes, loopLength)) {
         end_worker(w, true);
         return false;
     }
-    uint64_t left = total - 4;
+    uint64_t left = total - descriptionBytes - loopLength;
     auto fail = [&](int32_t verdict) {
         wipe(gStripe, sizeof(gStripe));
         while (left > 0) {
@@ -2358,7 +2568,7 @@ bool serve_frames(int c, const Request& rq, uint32_t format, Worker* w) {
         }
         return send_end(c, verdict);
     };
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = 0; i < sent; i++) {
         uint8_t d[4];
         ssize_t got = worker_read(w, d, sizeof(d), w->deadline, kIdleMs);
         if (got != static_cast<ssize_t>(sizeof(d)) || le32(d) > kMaxFrameMillis) {
@@ -2403,21 +2613,35 @@ bool reported_format_ok(uint32_t format, uint32_t reported) {
 bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* w) {
     if (rq.op == kOpProbe) {
         uint8_t msg[24];
-        ssize_t n = worker_read(w, msg, sizeof(msg), w->deadline, kIdleMs);
-        Ended e = end_worker(w, n != static_cast<ssize_t>(sizeof(msg)));
-        if (e != Ended::kClean || n != static_cast<ssize_t>(sizeof(msg))) {
-            if (retry_busy(e, rq, format, w)) return serve_worker(c, rq, format, hook, w);
-            return send_failure(c, e == Ended::kIncomplete && partial_format(format)
-                    ? kIncomplete : e == Ended::kClean ? kInvalid : status_of(e));
+        const ssize_t n=worker_read(w,msg,sizeof(msg),w->deadline,kIdleMs);
+        if (n != static_cast<ssize_t>(sizeof(msg))) {
+            Ended e=end_worker(w,true);
+            if (retry_busy(e,rq,format,w)) return serve_worker(c,rq,format,hook,w);
+            return send_failure(c,e==Ended::kIncomplete && partial_format(format) ? kIncomplete : status_of(e));
         }
-        uint32_t fmt = le32(msg + 4), pw = le32(msg + 8), ph = le32(msg + 12), anim = le32(msg + 16);
-        const uint32_t cs = le32(msg + 20);
-        if (memcmp(msg, "DPR2", 4) != 0 || !reported_format_ok(format, fmt) || pw == 0 || ph == 0 ||
-            pw > kMaxDimension || ph > kMaxDimension || !color_space_ok(cs) || !probe_metadata_ok(anim) ||
-            ((anim & 1) != 0 && !may_be_animated(format))) {
-            return send_failure(c, kInvalid);
+        const uint32_t fmt=le32(msg+4), pw=le32(msg+8), ph=le32(msg+12), anim=le32(msg+16), cs=le32(msg+20);
+        if (memcmp(msg,"DPR2",4)!=0 || !reported_format_ok(format,fmt) || pw==0 || ph==0
+                || pw>kMaxDimension || ph>kMaxDimension || !color_space_ok(cs) || !probe_metadata_ok(anim)
+                || ((anim&1)!=0 && !may_be_animated(format))
+                || ((anim & kProbePlainJpegHeader) != 0 && (format != kFormatJpeg || (anim & kProbeAlpha) != 0
+                        || ((anim >> kProbeDepthShift) & 31) != 8))) {
+            end_worker(w,true);
+            return send_failure(c,kInvalid);
         }
-        return send_reply(c, kOk, fmt, pw, ph, anim, 0, cs) && send_end(c, kOk);
+        uint8_t description[kColorDescriptionBytes];
+        if (!read_color_description(w,cs,description)) {
+            end_worker(w,true);
+            return send_failure(c,kInvalid);
+        }
+        uint8_t extra;
+        const ssize_t more=worker_read(w,&extra,1,w->deadline,kIdleMs);
+        Ended e=end_worker(w,more!=0);
+        if (more!=0 || e!=Ended::kClean) {
+            if (retry_busy(e,rq,format,w)) return serve_worker(c,rq,format,hook,w);
+            return send_failure(c,more!=0 || e==Ended::kClean ? kInvalid : status_of(e));
+        }
+        const uint32_t bytes=cs==kColorCustom ? kColorDescriptionBytes : 0;
+        return send_reply(c,kOk,fmt,pw,ph,anim,bytes,cs) && write_all(c,description,bytes) && send_end(c,kOk);
     }
 
     if (rq.op == kOpFrames) return serve_frames(c, rq, format, w);
@@ -2432,11 +2656,24 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
     }
     uint32_t tw = le32(hdr + 4), th = le32(hdr + 8), turn = le32(hdr + 12), cs = le32(hdr + 16);
     uint32_t gw = le32(hdr + 20), gh = le32(hdr + 24);
+    // Gain pixels may say their gain image is greyscale. The flag goes on to Android, the turn check below sees none.
+    const bool gainOp = rq.op == kOpGainmap || rq.op == kOpGainRegion;
+    const uint32_t gainMono = gainOp ? turn & kGainMono : 0;
+    turn &= ~gainMono;
     const bool wide = (cs & kWidePixels) != 0;
-    const uint32_t pixelFormat = wide ? 1 : 0;
+    const bool straight = (cs & kStraightPixels) != 0;
+    const uint32_t pixelFormat = (wide ? 1 : 0) | (straight ? 2 : 0);
     uint32_t rot = turn & ~kMirrored;
     bool turned = rot == 90 || rot == 270;
     bool box = hook || (turned ? (tw <= rq.arg1 && th <= rq.arg0) : (tw <= rq.arg0 && th <= rq.arg1));
+    if (rq.op == kOpGainmap) {
+        box = box && turn == 0 && gw == 0 && gh == 0 && cs == kColorSrgb && format == kFormatJpeg;
+    }
+    if (rq.op == kOpGainRegion) {
+        // A gain region: a region's limits, never turned, sRGB, no gain block of its own.
+        box = tw <= region_out(rq.arg2, request_sample(rq)) && th <= region_out(rq.arg3, request_sample(rq)) &&
+              turn == 0 && gw == 0 && gh == 0 && cs == kColorSrgb && format == kFormatJpeg;
+    }
     if (rq.op == kOpRegion) {
         // A region: at most the reply size its request allows, never turned, no gain map.
         box = tw <= region_out(rq.arg2, request_sample(rq)) && th <= region_out(rq.arg3, request_sample(rq)) && turn == 0 && gw == 0;
@@ -2445,17 +2682,25 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
     // it is refused here, so the host never meets it.
     uint64_t maxPixels = std::min(gSmallLane ? kSmallPixels : kMaxPixels, wide ? kMaxPixels / 2 : kMaxPixels);
     if (memcmp(hdr, "DSR4", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > maxPixels || !box ||
-        (rot != 0 && rot != 180 && !turned) || (cs & ~(kWidePixels | 7u)) != 0 || !color_space_ok(cs & ~kWidePixels) ||
-        pixelFormat != request_pixel_format(rq) || (wide && gw != 0) ||
+        (rot != 0 && rot != 180 && !turned) || (cs & ~(kWidePixels | kStraightPixels | 15u)) != 0 || !color_space_ok(cs & ~(kWidePixels | kStraightPixels)) ||
+        pixelFormat != request_pixel_format(rq) || ((wide || straight) && gw != 0) ||
         (gw == 0) != (gh == 0) || gw > tw || gh > th || static_cast<uint64_t>(gw) * gh > kMaxGainPixels ||
         (hook && gw != 0)) {
         end_worker(w, true);
         return send_failure(c, kInvalid);
     }
+    const uint32_t color=cs & ~(kWidePixels | kStraightPixels);
+    const uint32_t descriptionBytes=color==kColorCustom ? kColorDescriptionBytes : 0;
+    uint8_t description[kColorDescriptionBytes];
+    if (!read_color_description(w,color,description)) {
+        end_worker(w,true);
+        return send_failure(c,kInvalid);
+    }
     uint64_t base = static_cast<uint64_t>(tw) * th * (wide ? 8 : 4);
     uint64_t gainPixels = static_cast<uint64_t>(gw) * gh * 4;
     uint64_t left = base + (gw != 0 ? kGainBlockBytes + gainPixels : 0);
-    if (!send_reply(c, kOk, format, tw, th, turn, static_cast<uint32_t>(left), cs)) {
+    if (!send_reply(c, kOk, format, tw, th, turn | gainMono, static_cast<uint32_t>(left + descriptionBytes), cs)
+            || !write_all(c,description,descriptionBytes)) {
         end_worker(w, true);
         return false;
     }
@@ -2498,7 +2743,7 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         // A worker that stops early, or sends a colour above alpha (only a compromised one does), ends here. The
         // promised length is kept with zeros and the trailer carries the verdict, so Android tells a bad file or a
         // failed worker from a broken link.
-        if (got != static_cast<ssize_t>(want) || !(inGain ? opaque(gStripe, want) : wide ? premultiplied_wide(gStripe, want) : premultiplied(gStripe, want))) {
+        if (got != static_cast<ssize_t>(want) || !((inGain || gainOp) ? opaque(gStripe, want) : wide ? premultiplied_wide(gStripe, want, straight) : straight || premultiplied(gStripe, want))) {
             bool bad = got == static_cast<ssize_t>(want);
             Ended e = end_worker(w, true);
             verdict = bad ? kInvalid : late_status(e);
@@ -2523,6 +2768,18 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
     Ended e = end_worker(w, more != 0);
     verdict = more != 0 ? kInvalid : complete_pixels_status(e, format, rq.op);
     return send_end(c, verdict);
+}
+
+// Leave the existing small lane, worker margin and a useful worker arena before populating a large input.
+constexpr bool input_fits(uint64_t length, uint64_t available) {
+    constexpr uint64_t reserve = kSmallReserve + kWorkerMargin + kSmallArena;
+    return available > reserve && length <= available - reserve;
+}
+
+bool streamed_input(const Request& rq, uint32_t format) {
+    return (format == kFormatJpeg || format == kFormatPng) &&
+            (rq.op == kOpThumbnail || rq.op == kOpRegion) && rq.inputLen > kMaxBufferedBytes &&
+            !(rq.op == kOpThumbnail && rq.arg3 == 1);
 }
 
 // One request. Returns false when the connection must end (the host's stream is broken).
@@ -2560,14 +2817,14 @@ bool serve_one(int c) {
     bool hook = false;
 #endif
     if (rq.op != kOpPing && rq.op != kOpProbe && rq.op != kOpThumbnail && rq.op != kOpFrames && rq.op != kOpRegion &&
+        rq.op != kOpGainmap && rq.op != kOpGainRegion &&
         !hook) {
         return false;
     }
     // A JPEG or PNG thumbnail of a file larger than kMaxBufferedBytes streams: the file goes to the worker as it
-    // arrives and is never held whole. Everything else is read into a memory file first, at most kMaxBufferedBytes,
-    // so its metadata is read from the whole file.
-    bool streamed = !hook && (format == kFormatJpeg || format == kFormatPng) &&
-                    (rq.op == kOpThumbnail || rq.op == kOpRegion) && rq.inputLen > kMaxBufferedBytes;
+    // arrives and is never held whole. An explicit gain preview and other random-access formats use a memory file,
+    // admitted from the available memory before any of it is populated.
+    bool streamed = !hook && streamed_input(rq, format);
     int32_t refuse = -1;
     if (!pixel_request_ok(rq)) {
         refuse = kInvalid;
@@ -2577,12 +2834,15 @@ bool serve_one(int c) {
         refuse = kBigLane;
     } else if (!hook && format == kFormatUnknown) {
         refuse = kUnsupported;
-    } else if (!streamed && rq.inputLen > kMaxBufferedBytes) {
+    } else if (rq.op == kOpThumbnail && rq.arg3 == 1 && format != kFormatJpeg) {
         refuse = kInvalid;
-    } else if ((rq.op == kOpThumbnail || rq.op == kOpFrames) &&
+    } else if (!streamed && rq.inputLen > kMaxBufferedBytes && !input_fits(rq.inputLen, meminfo("MemAvailable"))) {
+        refuse = kBusy;
+    } else if ((rq.op == kOpThumbnail || rq.op == kOpFrames || rq.op == kOpGainmap) &&
                (rq.arg0 == 0 || rq.arg1 == 0 || rq.arg0 > kMaxDimension || rq.arg1 > kMaxDimension)) {
         refuse = kInvalid;
-    } else if (rq.op == kOpRegion && !region_args_ok(rq.arg0, rq.arg1, rq.arg2, rq.arg3, request_sample(rq))) {
+    } else if ((rq.op == kOpRegion || rq.op == kOpGainRegion) &&
+               !region_args_ok(rq.arg0, rq.arg1, rq.arg2, rq.arg3, request_sample(rq))) {
         refuse = kInvalid;
     }
     if (refuse >= 0) {

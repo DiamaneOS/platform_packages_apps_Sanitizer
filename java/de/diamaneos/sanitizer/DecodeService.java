@@ -302,7 +302,9 @@ public final class DecodeService extends Service {
                 caller(Binder.getCallingUid()) == Owners.Caller.SYSTEM_SERVER, Binder.getCallingUid(),
                 request != null ? request.forUid : -1);
         Decoder.Request failed = new Decoder.Request(op, a, b, null, 0, 0, lane, waiting, deadline).forUser(owner);
-        if (request == null || request.file == null) {
+        if (request == null || request.file == null
+                || request.gainmapOnly != (op == GuestLink.OP_GAINMAP || op == GuestLink.OP_GAIN_REGION)
+                || request.gainmapPreview && op != GuestLink.OP_THUMBNAIL) {
             failed.status = GuestLink.INVALID;
             return failed;
         }
@@ -348,10 +350,10 @@ public final class DecodeService extends Service {
      * The descriptor is taken from the request here: from now on only the reader closes it.
      */
     private FdChannel.Input read(DecodeRequest request, int op, String lane) {
-        // A probe reads the head. A thumbnail of a large local JPEG or PNG streams.
+        // A probe reads the head. A larger admitted descriptor is transported without a Java input buffer.
         boolean head = op == GuestLink.OP_PROBE;
         int max = head ? IDecodeService.MAX_PROBE_BYTES : IDecodeService.MAX_BUFFERED_BYTES;
-        boolean stream = op == GuestLink.OP_THUMBNAIL || op == GuestLink.OP_REGION;
+        boolean stream = !head;
         long deadline = SystemClock.uptimeMillis() + READ_MILLIS;
         FdChannel channel = new FdChannel(request.file);
         Reads.Read<FdChannel.Input> read = () -> {
@@ -435,14 +437,17 @@ public final class DecodeService extends Service {
                     Decoder.Request r = DecodeService.this.run(request, owner, GuestLink.OP_PROBE, 0, 0);
                     r.releaseCharge();
                     info.status = status(r.status);
+                    if (r.answer != null) info.sourceError = r.answer.sourceError;
                     if (info.status == IDecodeService.STATUS_OK) {
                         info.format = r.answer.format;
                         info.width = r.answer.width;
                         info.height = r.answer.height;
                         info.animated = r.answer.extra == 1;
                         info.colorSpace = r.answer.colorSpace;
+                        info.colorDescription = r.answer.colorDescription;
                         info.bitDepth = r.answer.bitDepth;
                         info.hasAlpha = r.answer.hasAlpha;
+                        info.plainJpegHeader = r.answer.plainJpegHeader;
                     }
                     // The callers' own checks, once more before anything leaves.
                     if (DecodeChecks.check(info) != null) {
@@ -580,24 +585,33 @@ public final class DecodeService extends Service {
         Thumbnail t = new Thumbnail();
         if (maxWidth < 1 || maxHeight < 1 || maxWidth > GuestLink.MAX_DIMENSION
                 || maxHeight > GuestLink.MAX_DIMENSION || request == null
-                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0) {
+                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0
+                || request.gainmapOnly && request.pixelFormat != 0
+                || request.gainmapPreview && (request.gainmapOnly || request.pixelFormat != 0
+                        || maxWidth > 64 || maxHeight > 64)) {
             t.status = IDecodeService.STATUS_INVALID;
             return t;
         }
-        return held(run(request, owner, GuestLink.OP_THUMBNAIL, maxWidth, maxHeight, request.pixelFormat, 0, 0), maxWidth, maxHeight, uid,
-                owner);
+        final int operation = request.gainmapOnly ? GuestLink.OP_GAINMAP : GuestLink.OP_THUMBNAIL;
+        return held(run(request, owner, operation, maxWidth, maxHeight, request.pixelFormat,
+                request.gainmapPreview ? 1 : 0, 0),
+                maxWidth, maxHeight, uid, owner);
     }
 
     // A region of the stored image at full detail (GuestLink.OP_REGION), held and read in stripes like a thumbnail.
     private Thumbnail region(DecodeRequest request, int left, int top, int width, int height, int sample, int uid,
             int owner) {
         if (!GuestLink.regionArgsOk(left, top, width, height, sample) || request == null
-                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0) {
+                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0
+                || request.gainmapOnly && request.pixelFormat != 0
+                || request.gainmapPreview) {
             Thumbnail t = new Thumbnail();
             t.status = IDecodeService.STATUS_INVALID;
             return t;
         }
-        return held(run(request, owner, GuestLink.OP_REGION, left, top, width, height, sample | (request.pixelFormat << 16)),
+        // Gain pixels only: a region of the gain image (GuestLink.OP_GAIN_REGION).
+        final int operation = request.gainmapOnly ? GuestLink.OP_GAIN_REGION : GuestLink.OP_REGION;
+        return held(run(request, owner, operation, left, top, width, height, sample | (request.pixelFormat << 16)),
                 GuestLink.regionOut(width, sample), GuestLink.regionOut(height, sample), uid, owner);
     }
 
@@ -615,7 +629,12 @@ public final class DecodeService extends Service {
             t.rotation = a.extra;
             t.mirrored = a.mirrored;
             t.colorSpace = a.colorSpace;
+            t.colorDescription = a.colorDescription;
             t.pixelFormat = a.pixelFormat;
+            final boolean gainOnly = r.op == GuestLink.OP_GAINMAP || r.op == GuestLink.OP_GAIN_REGION;
+            t.gainmapOnly = gainOnly;
+            t.gainmapMono = gainOnly && a.gainMono;
+            t.sourceError = a.sourceError;
             final int bytes = DecodeChecks.bytesPerPixel(a.pixelFormat);
             if (bytes == 0 || a.width > IDecodeService.MAX_STRIPE_BYTES / bytes) {
                 t.status = IDecodeService.STATUS_INVALID;
@@ -639,7 +658,7 @@ public final class DecodeService extends Service {
                 return refused;
             }
             mExpiry.postDelayed(mExpireTask, IDecodeService.HANDLE_TIMEOUT_MILLIS + 100);
-            if (DecodeChecks.check(t, maxWidth, maxHeight) != null) {
+            if (DecodeChecks.check(t, maxWidth, maxHeight, gainOnly) != null) {
                 mHandles.release(t.handle, uid);
                 refused.status = IDecodeService.STATUS_INVALID;
                 return refused;
@@ -659,7 +678,16 @@ public final class DecodeService extends Service {
             f.status = IDecodeService.STATUS_INVALID;
             return f;
         }
-        Decoder.Request r = run(request, owner, GuestLink.OP_FRAMES, maxWidth, maxHeight);
+        if (request == null || request.frameWindow < 0 || request.frameWindow > IDecodeService.MAX_FRAMES
+                || request.firstFrame < 0 || request.firstFrame >= IDecodeService.MAX_TIMELINE_FRAMES
+                || request.frameBand < 0 || request.frameBand > GuestLink.MAX_DIMENSION
+                || (request.frameBand != 0 && request.frameWindow != 1)
+                || (request.frameWindow == 0 && request.firstFrame != 0)) {
+            f.status = IDecodeService.STATUS_INVALID;
+            return f;
+        }
+        Decoder.Request r = run(request, owner, GuestLink.OP_FRAMES, maxWidth, maxHeight, request.firstFrame,
+                request.frameWindow, request.frameBand);
         try {
             f.status = status(r.status);
             if (f.status != IDecodeService.STATUS_OK) return f;
@@ -670,6 +698,10 @@ public final class DecodeService extends Service {
             f.loopCount = a.loops;
             f.durations = a.durations.clone();
             f.colorSpace = a.colorSpace;
+            f.colorDescription = a.colorDescription;
+            f.firstFrame = a.firstFrame;
+            f.totalFrames = a.totalFrames;
+            f.frameHeight = a.frameHeight;
             f.stripeRows = Math.min(a.height * a.extra, Math.max(1, IDecodeService.MAX_STRIPE_BYTES / (a.width * 4)));
             Handles.Held kept = new Handles.Held(uid, owner, a.pixels, a.width, a.height * a.extra, f.stripeRows);
             Frames refused = new Frames();
@@ -679,7 +711,8 @@ public final class DecodeService extends Service {
                 return refused;
             }
             mExpiry.postDelayed(mExpireTask, IDecodeService.HANDLE_TIMEOUT_MILLIS + 100);
-            if (DecodeChecks.check(f, maxWidth, maxHeight) != null) {
+            if (DecodeChecks.check(f, maxWidth, maxHeight, request.firstFrame, request.frameWindow,
+                    request.frameBand) != null) {
                 mHandles.release(f.handle, uid);
                 refused.status = IDecodeService.STATUS_INVALID;
                 return refused;

@@ -25,14 +25,21 @@ final class QueueAdmissionChecks {
         Decoder.Request job = new Decoder.Request(GuestLink.OP_PING, 0, 0, null, 0, 0,
                 "queue", true, Long.MAX_VALUE);
         boolean fault = false;
-        Scheduler.sAdmissionForTest = point -> {
-            if (point == 4) throw new OutOfMemoryError("count installation");
-        };
+        Scheduler.sAdmissionForTest = point -> { if (point == 0) throw new OutOfMemoryError("before the atomic commit"); };
         try { queue.offer(job); } catch (OutOfMemoryError expected) { fault = true; }
         finally { Scheduler.sAdmissionForTest = null; }
-        check("queue admission: failure never publishes an uncounted job",
-                !fault || queue.size() == 0 && queue.queued().isEmpty(),
+        check("queue admission: the current precommit fault fires and leaves no publication",
+                fault && queue.size() == 0 && queue.queued().isEmpty(),
                 "fault " + fault + ", count " + queue.size() + ", visible " + queue.queued().size());
+        boolean accepted = queue.offer(job);
+        check("queue admission: a successful commit publishes the actual job and its count together",
+                accepted && queue.size() == 1 && queue.queued().size() == 1 && queue.queued().get(0) == job,
+                "accepted " + accepted + ", count " + queue.size());
+        check("queue admission: duplicate publication is refused without changing counts",
+                !queue.offer(job) && queue.size() == 1, "count " + queue.size());
+        check("queue admission: the committed job is claimed exactly once",
+                queue.poll(x -> true) == job && queue.poll(x -> true) == null && queue.size() == 0,
+                "remaining " + queue.size());
 
         HostChecks.FakeVm vm = new HostChecks.FakeVm();
         Decoder d = new Decoder(vm);

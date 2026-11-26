@@ -27,6 +27,8 @@
 
 #include <stdint.h>
 
+#include <algorithm>
+
 namespace decoder {
 
 constexpr uint32_t kPort = 5685;       // the big lane: any file
@@ -41,8 +43,10 @@ enum Op : uint32_t {
     kOpProbe = 2,      // format, size, animation (GIF, WebP, PNG, HEIF and AVIF only), no pixels
     kOpThumbnail = 3,  // pixels fitting arg0 x arg1, payload width * height * 4 premultiplied RGBA
     kOpHook = 5,       // test builds only: arg0 selects a lockdown hook
-    kOpFrames = 6,     // an animation (GIF, WebP): every frame fitting arg0 x arg1, see kMaxFrames
+    kOpFrames = 6,     // an animation: every frame fitting arg0 x arg1, or a window of them, see kMaxFrames
     kOpRegion = 7,     // a region of the stored image at full detail, see region_args_ok
+    kOpGainmap = 8,    // only gain pixels, arg0/arg1 are the requested stored-base dimensions
+    kOpGainRegion = 9, // a region of the gain image at full detail, see kGainMono
 };
 
 enum Status : int32_t {
@@ -80,8 +84,8 @@ enum Format : uint32_t {
     kFormatWbmp = 10,
 };
 
-// A JPEG or PNG streams through the VM and may be up to kMaxInputBytes. Every other file is held in a memory file
-// while its worker decodes it, and may be up to kMaxBufferedBytes.
+// Large JPEG and PNG pixel operations stream. Other operations use one memory file admitted against available RAM.
+// Both paths keep the existing wire ceiling. kMaxBufferedBytes is the threshold for the streaming choice.
 constexpr uint32_t kMaxInputBytes = 256u << 20;
 constexpr uint32_t kMaxBufferedBytes = 32u << 20;
 constexpr uint32_t kMaxDimension = 65535;
@@ -98,6 +102,33 @@ constexpr uint32_t kFrameObjectBytes = 4096;
 constexpr uint32_t kMaxFrameObjectBytes = 32u << 20;
 constexpr uint32_t kMaxFrames = kMaxFrameObjectBytes / kFrameObjectBytes;
 
+// A window of frames (kOpFrames with arg3 >= 1): the frames from arg2 on, as many as frames_window_count gives, all at
+// the size one frame has in any window (the box, shrunk only when one frame would not fit kMaxFramesBytes). The
+// payload is the colour description (custom only), the loop count, the first frame (arg2 echoed), the total frame
+// count, then per frame its duration and pixels. Reply.extra is the window's frame count. arg3 0 asks every frame.
+constexpr uint32_t kFramesWindowHeader = 12;
+// A window's animation may have up to kMaxTimelineFrames frames (every-frame replies keep kMaxFrames): Android keeps
+// 4 bytes of duration a frame for the whole timeline.
+constexpr uint32_t kMaxTimelineFrames = 1u << 20;
+// A frame band (arg3 1, arg4 the band's top row + 1): the frame at exactly min(box, canvas) per side, without the
+// kMaxPixels cap, and only its rows from the top on, at most frames_band_rows of them: a band, its headers, a
+// duration and a colour description (64 bytes) fit kMaxFramesBytes. The window header then also holds the frame's
+// height (kFramesBandHeader), Reply.height is the band's.
+constexpr uint32_t kFramesBandHeader = 16;
+
+constexpr uint32_t frames_band_rows(uint32_t width) {
+    return width == 0 ? 0 : std::max<uint32_t>(1, (kMaxFramesBytes - kFramesBandHeader - 4 - 64) / 4 / width);
+}
+
+constexpr uint32_t frames_window_count(uint32_t first, uint32_t window, uint32_t total, uint64_t frameBytes,
+                                       uint32_t descriptionBytes) {
+    return first >= total || window == 0 || descriptionBytes + kFramesWindowHeader + 4 + frameBytes > kMaxFramesBytes
+           ? 0
+           : static_cast<uint32_t>(std::min<uint64_t>(
+                     std::min<uint64_t>(window, total - first),
+                     (kMaxFramesBytes - descriptionBytes - kFramesWindowHeader) / (4 + frameBytes)));
+}
+
 struct Request {
     uint32_t magic;
     uint32_t op;
@@ -105,7 +136,7 @@ struct Request {
     uint32_t arg1;  // thumbnail: max height, region: top
     uint32_t inputLen;
     uint32_t arg2;  // thumbnail: pixel format, region: width
-    uint32_t arg3;  // region: height
+    uint32_t arg3;  // region: height, thumbnail: 1 for an explicit RGBA JPEG gain preview up to 64 x 64
     uint32_t arg4;  // region: low16 bits sample size, upper bits pixel format
 };
 static_assert(sizeof(Request) == 32);
@@ -132,15 +163,24 @@ constexpr bool region_args_ok(uint32_t left, uint32_t top, uint32_t width, uint3
            static_cast<uint64_t>(region_out(width, sample)) * region_out(height, sample) <= kMaxPixels;
 }
 
+// A gain region (kOpGainRegion): the region arguments of kOpRegion over the gain image of an Ultra HDR JPEG held whole,
+// in the gain image's stored pixels, pixel format 0. The region is clipped to the gain image (no overlap is INVALID), so
+// a one-row and a one-column region from 0, 0 give its stored size. The reply is a region's: never turned, no gain
+// block, sRGB, every alpha 255. Replies to kOpGainmap and kOpGainRegion carry kGainMono in Reply.extra when the gain
+// image is greyscale: Android decodes such a gain map to Gray_8 and hands it out as ALPHA_8, R = G = B here.
+constexpr uint32_t kGainMono = 1u << 17;
+
 constexpr uint32_t kWidePixels = 0x100;
+constexpr uint32_t kStraightPixels = 0x200;
 constexpr uint32_t kRegionSampleMask = 0xffff;
 constexpr uint32_t kProbeDepthShift = 8;
 constexpr uint32_t kProbeAlpha = 1u << 16;
 constexpr uint32_t kProbeMetadata = 1u << 17;
+constexpr uint32_t kProbePlainJpegHeader = 1u << 18;
 
 constexpr uint32_t request_pixel_format(const Request& request) {
     return request.op == kOpThumbnail ? request.arg2
-           : request.op == kOpRegion ? request.arg4 >> 16 : 0;
+           : request.op == kOpRegion || request.op == kOpGainRegion ? request.arg4 >> 16 : 0;
 }
 
 constexpr uint32_t request_sample(const Request& request) {
@@ -148,8 +188,17 @@ constexpr uint32_t request_sample(const Request& request) {
 }
 
 constexpr bool pixel_request_ok(const Request& request) {
-    return request_pixel_format(request) <= 1 &&
-           (request.op != kOpThumbnail || (request.arg3 == 0 && request.arg4 == 0));
+    return request_pixel_format(request) <= 3 &&
+           ((request_pixel_format(request) & 2) == 0 || request.op == kOpRegion
+             || (request.op == kOpThumbnail && request_pixel_format(request) == 2)) &&
+           (request.op != kOpThumbnail || (request.arg4 == 0 && (request.arg3 == 0 ||
+                (request.arg3 == 1 && request.arg2 == 0 && request.arg0 >= 1 && request.arg0 <= 64 &&
+                 request.arg1 >= 1 && request.arg1 <= 64)))) &&
+           (request.op != kOpGainmap || (request.arg2 == 0 && request.arg3 == 0 && request.arg4 == 0)) &&
+           (request.op != kOpGainRegion || request_pixel_format(request) == 0) &&
+           (request.op != kOpFrames || (request.arg2 < kMaxTimelineFrames && request.arg3 <= kMaxFrames &&
+                                        (request.arg3 != 0 || (request.arg2 == 0 && request.arg4 == 0)) &&
+                                        (request.arg4 == 0 || (request.arg3 == 1 && request.arg4 <= kMaxDimension))));
 }
 
 constexpr bool bit_depth_ok(uint32_t depth) {
@@ -158,7 +207,7 @@ constexpr bool bit_depth_ok(uint32_t depth) {
 
 constexpr bool probe_metadata_ok(uint32_t extra) {
     return extra <= 1 ||
-           ((extra & ~(1u | (31u << kProbeDepthShift) | kProbeAlpha | kProbeMetadata)) == 0 &&
+           ((extra & ~(1u | (31u << kProbeDepthShift) | kProbeAlpha | kProbeMetadata | kProbePlainJpegHeader)) == 0 &&
             (extra & kProbeMetadata) != 0 && bit_depth_ok((extra >> kProbeDepthShift) & 31));
 }
 
@@ -185,10 +234,11 @@ enum ColorSpace : uint32_t {
     kColorBt2020Hlg = 5,
     kColorBt2020Pq = 6,
     kColorLinearSrgb = 7,
+    kColorCustom = 8,
 };
 
 constexpr bool color_space_ok(uint32_t value) {
-    return value <= kColorLinearSrgb;
+    return value <= kColorCustom;
 }
 
 // Ultra HDR: a thumbnail of a JPEG with a gain map carries it after the base pixels: the gain block ("DSG1", width,

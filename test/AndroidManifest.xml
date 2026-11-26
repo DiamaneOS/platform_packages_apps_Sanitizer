@@ -26,6 +26,11 @@
     <uses-permission android:name="android.permission.USE_CUSTOM_VIRTUAL_MACHINE" />
     <uses-feature android:name="android.software.virtualization_framework" android:required="true" />
 
+    <!-- DiamaneOS a test-only Binder driver leaves the real service's passive dump thread free. -->
+    <instrumentation
+        android:name="de.diamaneos.sanitizer.LifecycleProbe"
+        android:targetPackage="de.diamaneos.sanitizer.test" />
+
     <application
         android:name=".TestApp"
         android:label="Decode service self-test"
@@ -37,6 +42,7 @@
         <activity
             android:name=".SelfTestActivity"
             android:exported="true"
+            android:permission="android.permission.DUMP"
             android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|locale|layoutDirection" />
     </application>

@@ -41,10 +41,18 @@ final class GuestVmChecks {
         Adapter() throws Exception {
             runs = (VmRuns) ClaimChecks.field(guest, "mRuns");
             runs.begin();
+            platform.seedRunning();
+            platform.setCallback(Runnable::run, (android.system.virtualmachine.VirtualMachineCallback)
+                    callbackFactory(guest, 1));
             set(guest, "mVm", platform);
             links.always = HostChecks.thumbOk(8, 8);
         }
 
+        @Override public long retryWait(int generation, long now) { return guest.retryWait(generation, now); }
+        @Override public boolean confirmed(int generation) { return runs.confirmed(generation); }
+        @Override public void awaitEnd(int generation, long millis) throws InterruptedException {
+            runs.awaitEnd(generation, millis);
+        }
         @Override public int generation() { return links.generation(); }
         @Override public Decoder.Connection link(boolean small, long deadline) throws java.io.IOException {
             return links.link(small, deadline);
@@ -61,11 +69,155 @@ final class GuestVmChecks {
     }
 
     static void run() throws Exception {
+        earlyStartContract();
+        managementDeath();
+        stopWithoutCallback();
+        pacedFailure();
+        sharedStopEpisode();
+        sharedLinkCloseEpisode();
         retryReference();
         callbackProof();
         stoppedCallbackSurvivesLogging();
         switchFault(false);
         switchFault(true);
+    }
+
+    static Object callbackFactory(GuestVm guest, int generation) throws Exception {
+        java.lang.reflect.Method f = GuestVm.class.getDeclaredMethod("callbacks", int.class);
+        f.setAccessible(true);
+        return f.invoke(guest, generation);
+    }
+
+    static void earlyStartContract() throws Exception {
+        for (int phase = 0; phase < 4; phase++) {
+            final int point = phase;
+            java.util.concurrent.atomic.AtomicInteger creates = new java.util.concurrent.atomic.AtomicInteger();
+            GuestVm guest = new GuestVm(new android.content.Context(), null, null, 1, false, () -> {
+                VirtualMachine vm = new VirtualMachine();
+                if (creates.getAndIncrement() == 0) {
+                    VirtualMachine.Action fault = () -> { throw new java.io.IOException("pre-start phase " + point); };
+                    if (point == 0) vm.beforeCreate = fault;
+                    if (point == 1) vm.afterCreate = fault;
+                    if (point == 2) vm.afterCid = fault;
+                    if (point == 3) vm.afterRegister = fault;
+                }
+                return vm;
+            }, Runnable::run);
+            java.lang.reflect.Method start = GuestVm.class.getDeclaredMethod("start");
+            start.setAccessible(true);
+            try { start.invoke(guest); } catch (java.lang.reflect.InvocationTargetException expected) {}
+            boolean recovered = false;
+            try { start.invoke(guest); recovered = guest.isRunning(); }
+            catch (java.lang.reflect.InvocationTargetException expected) {}
+            check("startup: pre-start failure " + phase + " permits a fresh instance",
+                    recovered && creates.get() == 2, "recovered " + recovered + ", creates " + creates);
+            try { guest.stop(); } catch (RuntimeException ignored) {}
+        }
+    }
+
+    static void managementDeath() throws Exception {
+        Adapter vm = new Adapter();
+        java.lang.reflect.Method factory = GuestVm.class.getDeclaredMethod("callbacks", int.class);
+        factory.setAccessible(true);
+        android.system.virtualmachine.VirtualMachineCallback cb =
+                (android.system.virtualmachine.VirtualMachineCallback) factory.invoke(vm.guest, 1);
+        cb.onStopped(vm.platform, -1);
+        check("teardown: Binder death is unknown rather than a confirmed guest exit",
+                !vm.runs.confirmed(1), "confirmed " + vm.runs.confirmed(1));
+    }
+
+    static void stopWithoutCallback() throws Exception {
+        for (boolean observed : new boolean[] {true, false}) {
+            VirtualMachine platform = new VirtualMachine();
+            platform.afterStart = () -> { throw new java.io.IOException("start result lost after running"); };
+            platform.reportEnd = false;
+            platform.observeStop = observed;
+            GuestVm guest = new GuestVm(new android.content.Context(), null, null, 1, false,
+                    () -> platform, Runnable::run);
+            java.lang.reflect.Method start = GuestVm.class.getDeclaredMethod("start");
+            start.setAccessible(true);
+            long[] now = {100000}; android.os.SystemClock.modelTime.set(now);
+            try {
+                try { start.invoke(guest); } catch (java.lang.reflect.InvocationTargetException expected) {}
+                for (int i = 0; i < 3; i++) {
+                    try { guest.stop(); } catch (IllegalStateException expected) {}
+                    now[0] += 2500;
+                }
+                VmRuns runs = (VmRuns) ClaimChecks.field(guest, "mRuns");
+                check("teardown: native exit receipt and an ambiguous successful stop stay distinct, observed " + observed,
+                        observed ? runs.confirmed(1) && ClaimChecks.field(guest, "mVm") == null
+                        : !runs.confirmed(1) && ClaimChecks.field(guest, "mVm") == platform,
+                        "confirmed " + runs.confirmed(1) + ", retained " + (ClaimChecks.field(guest, "mVm") == platform));
+                platform.deliver(1);
+                guest.stop();
+            } finally { android.os.SystemClock.modelTime.remove(); }
+        }
+    }
+
+    static void pacedFailure() throws Exception {
+        Adapter vm = new Adapter();
+        Scheduler.Clock clock = () -> System.nanoTime() / 1000000;
+        Decoder d = new Decoder(vm, clock);
+        byte[] first = {94, 1};
+        d.reserve("0/pace", first.length);
+        HostChecks.taken(d.run(new Decoder.Request(GuestLink.OP_THUMBNAIL, 8, 8, first, first.length,
+                first.length, "0/pace", true, clock.now() + 1500).forUser(0)));
+        CountDownLatch failed = new CountDownLatch(1);
+        vm.platform.stopAction = () -> { failed.countDown(); throw new IllegalStateException("persistent stop"); };
+        byte[] next = {94, 2};
+        d.reserve("10/pace", next.length);
+        Thread caller = new Thread(() -> HostChecks.taken(d.run(new Decoder.Request(GuestLink.OP_THUMBNAIL,
+                8, 8, next, next.length, next.length, "10/pace", true, clock.now() + 120).forUser(10))));
+        caller.start();
+        boolean reachedFailure = failed.await(1, TimeUnit.SECONDS);
+        caller.join(500);
+        Thread.sleep(350);
+        int attempts = vm.platform.stops;
+        check("teardown: one paced retry remains bounded after its caller leaves",
+                reachedFailure && !caller.isAlive() && attempts >= 1 && attempts <= 3 && d.switches() == 0,
+                "caller alive " + caller.isAlive() + ", attempts " + attempts + ", switches " + d.switches());
+        vm.platform.deliver(1);
+        long began = clock.now();
+        d.reserve("10/pace", next.length);
+        Decoder.Request result = HostChecks.taken(d.run(new Decoder.Request(GuestLink.OP_THUMBNAIL, 8, 8,
+                next, next.length, next.length, "10/pace", true, clock.now() + 1500).forUser(10)));
+        d.clearCache();
+        check("teardown: a real end releases a pending retry promptly",
+                result.status == GuestLink.OK && clock.now() - began < 500 && HostChecks.idleHeld(d) == 0,
+                "status " + result.status + ", elapsed " + (clock.now() - began) + ", held " + d.held());
+    }
+
+    static void sharedStopEpisode() throws Exception {
+        Adapter vm = new Adapter();
+        vm.platform.stopAction = () -> { throw new IllegalStateException("same-generation stop failure"); };
+        for (int i = 0; i < 3; i++) {
+            try { if (i == 1) vm.guest.stop(1); else vm.guest.stop(); }
+            catch (IllegalStateException expected) {}
+        }
+        int attempts = vm.platform.stops;
+        check("teardown: every stop entry shares one generation retry episode", attempts == 1,
+                "immediate platform attempts " + attempts);
+        vm.platform.deliver(1);
+        vm.guest.stop();
+    }
+
+    static void sharedLinkCloseEpisode() throws Exception {
+        Adapter vm = new Adapter();
+        java.util.concurrent.atomic.AtomicInteger attempts = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicBoolean fail = new AtomicBoolean(true);
+        GuestLink link = new GuestLink(new GuestLink.Channel() {
+            @Override public int read(byte[] b, int o, int n, long deadline) { return 0; }
+            @Override public void write(byte[] b, int o, int n, long deadline) {}
+            @Override public void close() {
+                attempts.incrementAndGet();
+                if (fail.get()) throw new OutOfMemoryError("link close before stop");
+            }
+        }, false);
+        ((GuestLink[]) ClaimChecks.field(vm.guest, "mLinks"))[0] = link;
+        for (int i = 0; i < 3; i++) try { vm.guest.stop(); } catch (IllegalStateException | OutOfMemoryError expected) {}
+        check("teardown: link retirement faults share the same paced episode", attempts.get() == 1,
+                "immediate link close attempts " + attempts);
+        fail.set(false); vm.platform.deliver(1); vm.guest.stop();
     }
 
     static void retryReference() throws Exception {
@@ -78,6 +230,7 @@ final class GuestVmChecks {
                 "failed " + failed + ", kept reference " + kept + ", stops " + vm.platform.stops
                 + ", closes " + vm.platform.closes);
         vm.platform.stopAction = () -> {};
+        Thread.sleep(VmRuns.RETRY_MIN + 5);
         vm.guest.stop();
         check("teardown: a later successful platform stop releases the retained VM",
                 ClaimChecks.field(vm.guest, "mVm") == null && !vm.guest.isRunning(), "reference retained "
@@ -107,20 +260,25 @@ final class GuestVmChecks {
         factory.setAccessible(true);
         android.system.virtualmachine.VirtualMachineCallback callback =
                 (android.system.virtualmachine.VirtualMachineCallback) factory.invoke(vm.guest, 1);
+        AtomicBoolean logged = new AtomicBoolean();
         android.util.Log.sWarnings = (tag, message) -> {
-            if (tag.equals("DecoderVm")) throw new OutOfMemoryError("stopped callback logging (injected)");
+            if (tag.equals("DecoderVm")) {
+                logged.set(true);
+                throw new OutOfMemoryError("stopped callback logging (injected)");
+            }
         };
         boolean fault = false;
         try {
-            callback.onStopped(vm.platform, 0);
+            vm.platform.observeExit();
+            callback.onStopped(vm.platform, 1);
         } catch (OutOfMemoryError e) {
             fault = true;
         } finally {
             android.util.Log.sWarnings = null;
         }
         check("teardown: a stopped callback keeps its confirmation even when logging fails",
-                fault && vm.runs.confirmed(1) && !vm.guest.isRunning(),
-                "log fault " + fault + ", confirmed " + vm.runs.confirmed(1));
+                logged.get() && vm.runs.confirmed(1) && !vm.guest.isRunning(),
+                "log fault " + logged.get() + ", confirmed " + vm.runs.confirmed(1));
         vm.platform.stopAction = () -> {};
         vm.guest.stop();
     }

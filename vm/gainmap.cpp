@@ -44,7 +44,8 @@ uint16_t rd16(const uint8_t* p, bool le) {
 // Calls fn(marker, payload, length) for each marker segment before the image data. False when the JPEG's structure
 // breaks before that.
 template <typename Fn>
-bool walk_markers(const uint8_t* d, size_t n, Fn fn) {
+bool walk_markers(const uint8_t* d, size_t n, Fn fn, bool* complete = nullptr) {
+    if (complete != nullptr) *complete = false;
     if (n < 4 || d[0] != 0xff || d[1] != 0xd8) return false;
     size_t at = 2;
     while (at + 4 <= n) {
@@ -54,7 +55,11 @@ bool walk_markers(const uint8_t* d, size_t n, Fn fn) {
             at++;
             continue;
         }
-        if (m == 0xd9 || m == 0xda) return true;  // end of image, start of scan
+        if (m == 0xd9 || m == 0xda) {
+            const size_t len = be16(d + at + 2);
+            if (complete != nullptr) *complete = m == 0xda && len >= 2 && len <= n - at - 2;
+            return true;
+        }
         size_t len = be16(d + at + 2);
         if (len < 2 || at + 2 + len > n) return false;
         if (!fn(m, d + at + 4, len - 2, at + 4)) return true;
@@ -174,6 +179,23 @@ bool gainmap_params_ok(const float* p) {
         if (!(es >= 0 && es <= 1 && eh >= 0 && eh <= 1)) return false;
     }
     return p[15] >= 1 && p[15] <= p[16] && p[16] <= 65536;
+}
+
+// Only a complete, recognized baseline header establishes this negative. Other metadata keeps gain discovery.
+bool jpeg_plain_header(const uint8_t* data, size_t size, bool iccValidated) {
+    bool complete = false, known = true, jfif = false, frame = false;
+    const bool ok = walk_markers(data, size, [&](uint8_t m, const uint8_t* p, size_t n, size_t) {
+        if (m == 0xe0) {
+            known &= !jfif && n >= 14 && memcmp(p, "JFIF\0", 5) == 0 && p[5] == 1 && p[6] <= 2
+                    && p[7] <= 2 && n == 14u + 3u * p[12] * p[13];
+            jfif = true;
+        } else if (m == 0xe2) {
+            known &= iccValidated && n >= 14 && memcmp(p, "ICC_PROFILE\0", 12) == 0;
+        } else if (m == 0xc0) frame = true;
+        else if (m != 0xdb && m != 0xc4 && m != 0xdd) known = false;
+        return true;
+    }, &complete);
+    return ok && complete && known && jfif && frame;
 }
 
 bool gainmap_find(const uint8_t* file, size_t size, Gainmap* g) {

@@ -99,6 +99,7 @@ final class Reads {
         Integer who = null;
         Handoff<T> h = null;
         try {
+            LifecycleFaults.at("read-setup");
             Runnable fault = sSetUpForTest;
             if (fault != null) fault.run();
             who = caller; // boxed once: giving the slot back allocates nothing
@@ -107,6 +108,7 @@ final class Reads {
             try {
                 Integer reader = who;
                 Handoff<T> handoff = h;
+                LifecycleFaults.at("read-submit");
                 mExecutor.execute(() -> reader(reader, lane, read, drop, close, handoff));
                 started = true;
             } finally {
@@ -173,6 +175,7 @@ final class Reads {
                     close.run();
                 } finally {
                     try {
+                        LifecycleFaults.at("read-publish");
                         Runnable hook = sAfterPublishForTest;
                         if (hook != null) hook.run();
                     } finally {
@@ -196,16 +199,21 @@ final class Reads {
             boolean newLane = l == null;
             try {
                 if (newCaller) {
+                    LifecycleFaults.at("read-caller");
                     c = new int[2];
                     mCallers.put(caller, c);
+                    LifecycleFaults.at("read-caller-installed");
                 }
                 if (newLane) {
+                    LifecycleFaults.at("read-lane");
                     l = new int[2];
                     Runnable fault = sLaneForTest;
                     if (fault != null) fault.run();
                     mLanes.put(lane, l);
+                    LifecycleFaults.at("read-lane-installed");
                 }
             } catch (Throwable t) {
+                LifecycleFaults.at("read-rollback");
                 // Remove only the tentative entries, including a put that installed its node before failing.
                 if (newCaller && c != null && mCallers.get(caller) == c) mCallers.remove(caller);
                 if (newLane && l != null && mLanes.get(lane) == l) mLanes.remove(lane);
@@ -232,6 +240,7 @@ final class Reads {
             mLock.notifyAll();
             // Commit every counter before optional removal, which can allocate when a map tree bin shrinks.
             try {
+                LifecycleFaults.at("read-cleanup");
                 Runnable fault = sCleanupForTest;
                 if (fault != null) fault.run();
                 if (l[0] == 0 && l[1] == 0) mLanes.remove(lane);
@@ -248,6 +257,7 @@ final class Reads {
             int[] c = mCallers.get(caller);
             if (--c[1] == 0 && c[0] == 0) {
                 try {
+                    LifecycleFaults.at("read-waiter");
                     Runnable fault = sWaitedForTest;
                     if (fault != null) fault.run();
                     mCallers.remove(caller);

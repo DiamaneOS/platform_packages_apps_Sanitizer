@@ -178,21 +178,40 @@ bool decode_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
 // what was decoded of it, and the frames after it stay on that picture, as Android plays a GIF that was cut short. A
 // damaged first frame fails the animation.
 
+// A window starts at the latest independent frame at or before its first frame (as Skia's SkFrameHolder finds a
+// frame's required frame): the first frame, a frame that covers the canvas, overwrites it and does not restore the
+// one before, or a frame after one that disposed the whole canvas to background (it is then as clear as at the start).
 bool frames_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink) {
-    uint32_t count = 0, loops = 0;
+    uint32_t count = 0, loops = 0, key = 0;
+    uint64_t keyAt = 0;
     {
         Freer<wuffs_gif__decoder> scan = {wuffs_gif__decoder__alloc()};
         if (scan.p == nullptr) return false;
         wuffs_base__io_buffer src = wuffs_base__ptr_u8__reader(const_cast<uint8_t*>(data), size, true);
         wuffs_base__image_config ic = {};
         if (!ok(wuffs_gif__decoder__decode_image_config(scan.p, &ic, &src))) return false;
+        const uint32_t cw = wuffs_base__pixel_config__width(&ic.pixcfg);
+        const uint32_t ch = wuffs_base__pixel_config__height(&ic.pixcfg);
         wuffs_base__frame_config fc = {};
+        bool clears = false;  // the frame before disposes the whole canvas to background
         while (ok(wuffs_gif__decoder__decode_frame_config(scan.p, &fc, &src))) {
-            if (count == kMaxFrames) return false;
+            if (count == frames_limit()) return false;
+            wuffs_base__rect_ie_u32 r = wuffs_base__frame_config__bounds(&fc);
+            const bool whole = r.min_incl_x == 0 && r.min_incl_y == 0 && r.max_excl_x >= cw && r.max_excl_y >= ch;
+            const wuffs_base__animation_disposal disposal = wuffs_base__frame_config__disposal(&fc);
+            const bool independent = count == 0 || clears ||
+                    (whole && wuffs_base__frame_config__overwrite_instead_of_blend(&fc) &&
+                     disposal != WUFFS_BASE__ANIMATION_DISPOSAL__RESTORE_PREVIOUS);
+            if (independent && count <= frames_target()) {
+                key = count;
+                keyAt = wuffs_base__frame_config__io_position(&fc);
+            }
+            clears = whole && disposal == WUFFS_BASE__ANIMATION_DISPOSAL__RESTORE_BACKGROUND;
             count++;
         }
         loops = wuffs_gif__decoder__num_animation_loops(scan.p);
     }
+    if (keyAt > size) return false;
     if (count == 0) return false;
     Freer<wuffs_gif__decoder> dec = {wuffs_gif__decoder__alloc()};
     if (dec.p == nullptr) return false;
@@ -220,15 +239,21 @@ bool frames_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
     if (!frames_begin(&out, w, h, count, loops, maxW, maxH, sink)) {
         return false;
     }
+    if (key > 0) {
+        // On from the independent frame: the canvas is as clear as at the start, the reader at its frame.
+        if (!ok(wuffs_gif__decoder__restart_frame(dec.p, key, keyAt))) return false;
+        src.meta.ri = static_cast<size_t>(keyAt);
+        frames_seek(&out, key);
+    }
     bool broken = false;
-    for (uint32_t i = 0; i < count; i++) {
+    for (uint32_t i = key; i < count && frames_more(&out); i++) {
         if (broken) {
             if (!frames_put(&out, canvas.p, stride, frame_millis(0), false)) return false;
             continue;
         }
         wuffs_base__frame_config fc = {};
         if (!ok(wuffs_gif__decoder__decode_frame_config(dec.p, &fc, &src))) {
-            if (i == 0) return false;
+            if (i == key) return false;
             broken = true;
             if (!frames_put(&out, canvas.p, stride, frame_millis(0), false)) return false;
             continue;
@@ -248,7 +273,7 @@ bool frames_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
         wuffs_base__status st = wuffs_gif__decoder__decode_frame(
                 dec.p, &pb, &src, blend, wuffs_base__make_slice_u8(work.p, wb.max_incl), nullptr);
         if (!frame_done(st)) {
-            if (i == 0) return false;
+            if (i == key) return false;
             broken = true;  // the rows decoded so far are on the canvas
         }
         uint64_t ms = wuffs_base__frame_config__duration(&fc) / WUFFS_BASE__FLICKS_PER_MILLISECOND;

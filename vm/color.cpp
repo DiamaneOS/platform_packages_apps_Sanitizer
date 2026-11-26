@@ -14,10 +14,12 @@
  * limitations under the License.
  */
 
-// Named RGB profiles retain their encoded pixels and a bounded colour tag. Other readable profiles use skcms to
-// convert into Display P3 when their gamut reaches beyond sRGB, into sRGB otherwise. Only the VM parses ICC bytes.
+// RGB profiles retain checked scalar colour descriptions. Only the VM parses encoded ICC bytes.
 
 #include <string.h>
+#include <cmath>
+#include <initializer_list>
+#include "color_description.h"
 
 #include <skcms.h>
 
@@ -26,6 +28,7 @@
 namespace decoder {
 
 uint32_t gColorSpace = kColorSrgb;
+float gColorDescription[16] = {};
 
 namespace {
 
@@ -35,6 +38,7 @@ constexpr size_t kMaxIccBytes = 4u << 20;
 struct Xform {
     bool active;
     skcms_ICCProfile src;
+    skcms_ICCProfile target;
     const skcms_ICCProfile* dst;
     uint8_t* icc;  // the bytes src points into, held for the worker's life
 };
@@ -105,6 +109,99 @@ bool wider_than_srgb(const skcms_ICCProfile* src) {
     return false;
 }
 
+// Matches native normalization of the common numerical transfer functions.
+skcms_TransferFunction normalized_transfer(skcms_TransferFunction t) {
+    const auto* srgb = skcms_sRGB_TransferFunction();
+    const float x[] = {t.g,t.a,t.b,t.c,t.d,t.e,t.f};
+    const float y[] = {srgb->g,srgb->a,srgb->b,srgb->c,srgb->d,srgb->e,srgb->f};
+    bool same = true;
+    for (int i=0; i<7; ++i) same = same && std::fabs(x[i]-y[i]) < 0.001f;
+    if (same) return *srgb;
+    if (std::fabs(t.a-1)<0.001f && std::fabs(t.b)<0.001f && std::fabs(t.e)<0.001f && t.d<=0) {
+        if (std::fabs(t.g-2.2f)<0.001f) return {2.2f,1,0,0,0,0,0};
+        if (std::fabs(t.g-1)<0.001f) return {1,1,0,0,0,0,0};
+    }
+    if (std::fabs(t.c-1)<0.001f && std::fabs(t.f)<0.001f && t.d>=1) return {1,1,0,0,0,0,0};
+    return t;
+}
+
+bool numerical_transfer(const skcms_ICCProfile& profile, skcms_TransferFunction* transfer) {
+    if (profile.has_trc && profile.trc[0].table_entries==0 && profile.trc[1].table_entries==0
+            && profile.trc[2].table_entries==0
+            && memcmp(&profile.trc[0].parametric,&profile.trc[1].parametric,sizeof(skcms_TransferFunction))==0
+            && memcmp(&profile.trc[0].parametric,&profile.trc[2].parametric,sizeof(skcms_TransferFunction))==0) {
+        *transfer=normalized_transfer(profile.trc[0].parametric);
+        return true;
+    }
+    if (skcms_TRCs_AreApproximateInverse(&profile,skcms_sRGB_Inverse_TransferFunction())) {
+        *transfer=*skcms_sRGB_TransferFunction();
+        return true;
+    }
+    return false;
+}
+
+bool profile_matches(const skcms_ICCProfile& src, const skcms_ICCProfile& named) {
+    if (!src.has_toXYZD50 || !named.has_toXYZD50) return false;
+    for (int row=0; row<3; ++row) for (int col=0; col<3; ++col) {
+        const float value=src.toXYZD50.vals[row][col];
+        if (!std::isfinite(value) || std::fabs(value-named.toXYZD50.vals[row][col])>0.001f) return false;
+    }
+    skcms_TransferFunction a,b;
+    if (!numerical_transfer(src,&a) || !numerical_transfer(named,&b)) return false;
+    const float x[]={a.a,a.b,a.c,a.d,a.e,a.f,a.g};
+    const float y[]={b.a,b.b,b.c,b.d,b.e,b.f,b.g};
+    for (int i=0; i<7; ++i) {
+        if (!std::isfinite(x[i]) || std::fabs(x[i]-y[i]) >= (i==3 ? 0.002f : 0.001f)) return false;
+    }
+    return true;
+}
+
+bool native_srgb_singleton(const skcms_ICCProfile& src, uint32_t* tag) {
+    if (!src.has_toXYZD50) return false;
+    const auto& matrix=skcms_sRGB_profile()->toXYZD50;
+    for (int row=0; row<3; ++row) for (int col=0; col<3; ++col) {
+        const float value=src.toXYZD50.vals[row][col];
+        if (!std::isfinite(value) || std::fabs(value-matrix.vals[row][col])>=0.01f) return false;
+    }
+    skcms_TransferFunction transfer;
+    if (!numerical_transfer(src,&transfer)) return false;
+    const auto* srgb=skcms_sRGB_TransferFunction();
+    const skcms_TransferFunction linear={1,1,0,0,0,0,0};
+    if (memcmp(&transfer,srgb,sizeof(transfer))==0) { *tag=kColorSrgb;return true; }
+    if (memcmp(&transfer,&linear,sizeof(transfer))==0) { *tag=kColorLinearSrgb;return true; }
+    return false;
+}
+
+bool use_custom_profile(const skcms_ICCProfile& src) {
+    skcms_Matrix3x3 inverse;
+    if (!src.has_toXYZD50 || !skcms_Matrix3x3_invert(&src.toXYZD50, &inverse)) return false;
+    const bool common = src.has_trc && src.trc[0].table_entries==0 && src.trc[1].table_entries==0
+            && src.trc[2].table_entries==0
+            && memcmp(&src.trc[0].parametric,&src.trc[1].parametric,sizeof(skcms_TransferFunction))==0
+            && memcmp(&src.trc[0].parametric,&src.trc[2].parametric,sizeof(skcms_TransferFunction))==0;
+    const bool approximate = !common && skcms_TRCs_AreApproximateInverse(&src, skcms_sRGB_Inverse_TransferFunction());
+    const skcms_TransferFunction transfer = normalized_transfer(common ? src.trc[0].parametric : *skcms_sRGB_TransferFunction());
+    float description[16];
+    for (int col=0; col<3; ++col) for (int row=0; row<3; ++row) description[col*3+row]=src.toXYZD50.vals[row][col];
+    const float params[] = {transfer.a,transfer.b,transfer.c,transfer.d,transfer.e,transfer.f,transfer.g};
+    memcpy(description+9,params,sizeof(params));
+    if (!color_description_ok(description) || skcms_TransferFunction_getType(&transfer)==skcms_TFType_Invalid) return false;
+    if (!common && !approximate) {
+        skcms_Init(&gXform.target);
+        skcms_SetTransferFunction(&gXform.target,&transfer);
+        skcms_SetXYZD50(&gXform.target,&src.toXYZD50);
+        uint8_t probe[4]={128,128,128,255};
+        if (!skcms_Transform(probe,skcms_PixelFormat_RGBA_8888,skcms_AlphaFormat_Unpremul,&src,
+                probe,skcms_PixelFormat_RGBA_8888,skcms_AlphaFormat_Unpremul,&gXform.target,1)) return false;
+        gXform.src=src;
+        gXform.dst=&gXform.target;
+        gXform.active=true;
+    }
+    memcpy(gColorDescription,description,sizeof(description));
+    gColorSpace=kColorCustom;
+    return true;
+}
+
 // Sets up the conversion from src, which must point into memory that lives as long as the worker.
 void use_profile(const skcms_ICCProfile& src) {
     gXform.active = false;  // a later profile of the same file (an ICC after a default) replaces the earlier one
@@ -112,18 +209,20 @@ void use_profile(const skcms_ICCProfile& src) {
         gColorSpace = kColorSrgb;
         return;
     }
-    if (skcms_ApproximatelyEqualProfiles(&src, display_p3())) {
+    if (native_srgb_singleton(src,&gColorSpace)) return;
+    if (profile_matches(src, *display_p3())) {
         gColorSpace = kColorDisplayP3;
         return;
     }
     const uint32_t namedColors[] = {kColorAdobeRgb, kColorProPhotoRgb, kColorBt2020, kColorLinearSrgb};
     for (uint32_t color : namedColors) {
         skcms_ICCProfile named;
-        if (named_profile(color, &named) && skcms_ApproximatelyEqualProfiles(&src, &named)) {
+        if (named_profile(color, &named) && profile_matches(src, named)) {
             gColorSpace = color;
             return;
         }
     }
+    if (use_custom_profile(src)) return;
     bool wide = wider_than_srgb(&src);
     const skcms_ICCProfile* dst = wide ? display_p3() : skcms_sRGB_profile();
     // A profile skcms cannot convert from (checked on one pixel) leaves the pixels as they are, in sRGB.
@@ -144,6 +243,7 @@ void use_profile(const skcms_ICCProfile& src) {
 void color_reset() {
     arena_free(gXform.icc);
     gXform = {};
+    memset(gColorDescription,0,sizeof(gColorDescription));
     gColorSpace = kColorSrgb;
 }
 
@@ -159,6 +259,27 @@ void color_from_icc(const uint8_t* icc, size_t len) {
     }
     gXform.icc = copy;
     use_profile(p);
+}
+
+void color_from_rgb_metadata(float gamma, const float* chromaticities) {
+    skcms_ICCProfile profile;
+    skcms_Init(&profile);
+    skcms_Matrix3x3 matrix = skcms_sRGB_profile()->toXYZD50;
+    if (chromaticities != nullptr) {
+        skcms_Matrix3x3 candidate;
+        if (skcms_PrimariesToXYZD50(chromaticities[2], chromaticities[3],
+                chromaticities[4], chromaticities[5], chromaticities[6], chromaticities[7],
+                chromaticities[0], chromaticities[1], &candidate)) {
+            matrix = candidate;
+        }
+    }
+    if (!std::isfinite(gamma) || gamma < 0) return;
+    const skcms_TransferFunction transfer = gamma == 0 ? *skcms_sRGB_TransferFunction()
+            : skcms_TransferFunction{gamma, 1, 0, 0, 0, 0, 0};
+    if (skcms_TransferFunction_getType(&transfer) == skcms_TFType_Invalid) return;
+    skcms_SetTransferFunction(&profile, &transfer);
+    skcms_SetXYZD50(&profile, &matrix);
+    use_profile(profile);
 }
 
 void color_from_cicp(uint32_t primaries, uint32_t transfer) {
@@ -224,17 +345,30 @@ void color_apply16(uint8_t* row, uint32_t w, bool premultiplied) {
 
 void color_warm_up() {
     skcms_DisableRuntimeCPUDetection();
-    // A conversion runs once in the broker, so every first-use set-up of skcms is done before any worker is forked.
+    // Both sample widths and alpha modes initialize their transforms in the broker before any worker is forked.
     skcms_ICCProfile p;
     skcms_Init(&p);
     skcms_SetTransferFunction(&p, skcms_sRGB_TransferFunction());
     skcms_Matrix3x3 m;
     if (skcms_PrimariesToXYZD50(0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f, 0.3127f, 0.3290f, &m)) {
         skcms_SetXYZD50(&p, &m);
-        use_profile(p);
-        uint8_t px[8] = {10, 200, 30, 255, 250, 5, 128, 128};
-        color_apply(px, 2, false);
-        color_apply(px, 2, true);
+        // Profile preservation must still initialize every row transform before a worker is forked.
+        for (bool premultiplied : {false, true}) {
+            const skcms_AlphaFormat alpha = premultiplied ? skcms_AlphaFormat_PremulAsEncoded
+                                                         : skcms_AlphaFormat_Unpremul;
+            uint8_t px[8] = {10, 200, 30, 255, 100, 5, 128, 128};
+            const uint16_t samples[8] = {2570, 51400, 7710, 65535, 25700, 1285, 32896, 32896};
+            uint8_t wide[16];
+            for (size_t i=0; i<8; ++i) {
+                wide[2*i]=static_cast<uint8_t>(samples[i]);
+                wide[2*i+1]=static_cast<uint8_t>(samples[i]>>8);
+            }
+            const bool bytesReady = skcms_Transform(px,skcms_PixelFormat_RGBA_8888,alpha,&p,
+                    px,skcms_PixelFormat_RGBA_8888,alpha,display_p3(),2);
+            const bool wideReady = skcms_Transform(wide,skcms_PixelFormat_RGBA_16161616LE,alpha,&p,
+                    wide,skcms_PixelFormat_RGBA_16161616LE,alpha,display_p3(),2);
+            if (!bytesReady || !wideReady) __builtin_trap();
+        }
     }
     color_reset();
 }

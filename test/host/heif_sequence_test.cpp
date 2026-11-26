@@ -163,5 +163,32 @@ int main() {
     check(frame_loops(UINT64_MAX - 1, true, true, 1, &loops) && loops == 65535,
           "large finite repeat remains within existing wire limit");
 
+    // Window starts at sync samples (frame_start): stss sample numbers are 1-based.
+    {
+        auto start = [](std::vector<uint8_t> stss, std::vector<uint32_t> order, uint32_t want,
+                        bool (*usable)(uint32_t)) {
+            std::vector<uint32_t> position(order.size()), lowest(order.size());
+            FrameTable sync = {stss.empty() ? nullptr : stss.data(), stss.size()};
+            return frame_start(sync, order.data(), static_cast<uint32_t>(order.size()), want, position.data(),
+                               lowest.data(), usable);
+        };
+        auto any = [](uint32_t) { return true; };
+        std::vector<uint32_t> inOrder = {0, 1, 2, 3, 4, 5, 6, 7};
+        check(start({}, inOrder, 6, any) == 0, "no stss: decode from the first sample");
+        check(start(words({0, 3, 1, 4, 7}), inOrder, 5, any) == 3, "latest sync sample at or before the window");
+        check(start(words({0, 3, 1, 4, 7}), inOrder, 6, any) == 6, "a sync sample at the window's first frame");
+        check(start(words({0, 3, 1, 4, 7}), inOrder, 2, any) == 0, "before the second sync sample");
+        check(start(words({0, 3, 1, 4, 7}), inOrder, 6, [](uint32_t s) { return s != 6; }) == 3,
+              "an unusable sync sample (not an IDR) is passed over");
+        // Decode order 0 1 2 3 4 5 6 7 presented as 0 2 1 3 5 4 6 7: sample 4 (a sync sample) is presented after
+        // sample 5, which is decoded after it: starting at 4 would show 5 too late. Sample 3 is clean.
+        std::vector<uint32_t> reordered = {0, 2, 1, 3, 5, 4, 6, 7};
+        check(start(words({0, 2, 4, 5}), reordered, 5, any) == 3, "a sync sample with an earlier frame after it");
+        check(start(words({0, 3, 1, 4, 5}), reordered, 5, any) == 3, "the clean one before it");
+        check(start(words({0, 2, 4, 2}), inOrder, 6, any) == 0, "descending stss refused");
+        check(start(words({0, 1, 9}), inOrder, 6, any) == 0, "stss past the samples refused");
+        check(start(words({0, 2, 4}), inOrder, 6, any) == 0, "short stss refused");
+    }
+
     printf("HEIF-SEQUENCE pass=%d fail=0\n", passed);
 }

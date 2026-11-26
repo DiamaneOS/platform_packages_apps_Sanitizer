@@ -19,12 +19,16 @@ package android.os;
 /** Host checks only: the one method of Android's SystemClock that Decoder uses, so it compiles with a plain JDK. */
 public final class SystemClock {
     private SystemClock() {}
+    public static final ThreadLocal<long[]> modelTime = new ThreadLocal<>();
 
     public static void sleep(long millis) {
+        long[] model = modelTime.get();
+        if (model != null) { model[0] += millis; return; }
         try { Thread.sleep(millis); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
 
     public static long uptimeMillis() {
-        return System.nanoTime() / 1000000;
+        long[] model = modelTime.get();
+        return model != null ? model[0] : System.nanoTime() / 1000000;
     }
 }

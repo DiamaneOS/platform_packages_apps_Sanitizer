@@ -44,6 +44,10 @@ public final class HealthProvider extends ContentProvider {
 
     @Override
     public void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
+        if (args != null && args.length > 0 && "lifecycle".equals(args[0])) {
+            ((DecoderProvider) getContext().getApplicationContext()).decoder().dumpLifecycle(pw);
+            return;
+        }
         if (args == null || args.length == 0 || !"health".equals(args[0])) {
             pw.println("decode service: run with the argument 'health' for the health check");
             return;
@@ -70,6 +74,7 @@ public final class HealthProvider extends ContentProvider {
         int[] refused = d.refusals();
         pw.println("no room since start: " + refused[Decoder.FOR_INPUT] + " at read, " + refused[Decoder.FOR_REPLY]
                 + " at reply, " + refused[Decoder.FOR_HANDLE] + " for handles");
+        d.dumpLifecycle(pw);
         pw.println(ok ? "health ok" : "health FAIL");
     }
 

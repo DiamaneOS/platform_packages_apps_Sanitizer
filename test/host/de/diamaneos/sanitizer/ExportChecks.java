@@ -72,8 +72,9 @@ final class ExportChecks {
         try {
             final HostChecks.FakeVm vm = new HostChecks.FakeVm();
             vm.countStarts = true;
-            vm.alwaysMade = () -> new IsolationChecks.SlowChannel(HostChecks.thumbOk(8, 8), 10);
-            vm.smallAlwaysMade = () -> new IsolationChecks.SlowChannel(HostChecks.thumbOk(8, 8), 10);
+            // A VM that answers its warm-up ping, as the real one does: an export run's end warms the next start up.
+            vm.alwaysMade = () -> new SlowOpChannel(HostChecks.thumbOk(8, 8), 10);
+            vm.smallAlwaysMade = () -> new SlowOpChannel(HostChecks.thumbOk(8, 8), 10);
             final Decoder decoder = new Decoder(vm, clock::get);
             final int first = decoder.exportOwner(10, ExportDomains.APK_ASSETS, "first:serial41");
             final int next = decoder.exportOwner(10, ExportDomains.APK_ASSETS, "next:serial41");
@@ -101,5 +102,37 @@ final class ExportChecks {
             Decoder.sAllSentForTest = null;
             Decoder.sLimits = Decoder.DEFAULT_LIMITS;
         }
+    }
+
+    /** A link that answers after a pause: a ping as a ping, anything else with its reply. */
+    static final class SlowOpChannel implements GuestLink.Channel {
+        private final HostChecks.OpChannel mInner;
+        private final long mMillis;
+        private boolean mWaited;
+
+        SlowOpChannel(byte[] reply, long millis) {
+            mInner = new HostChecks.OpChannel(reply);
+            mMillis = millis;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len, long deadline) throws java.io.IOException {
+            if (!mWaited) {
+                mWaited = true;
+                try {
+                    Thread.sleep(mMillis);
+                } catch (InterruptedException e) {
+                    throw new java.io.InterruptedIOException();
+                }
+            }
+            return mInner.read(b, off, len, deadline);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len, long deadline) {
+            mInner.write(b, off, len, deadline);
+        }
+
+        @Override public void close() {}
     }
 }

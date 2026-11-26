@@ -298,11 +298,11 @@ public final class HostChecks {
                 pass("named probe colour " + color, "");
             } else fail("named probe colour " + color, String.valueOf(probe));
         }
-        expectRefused("unknown probe colour", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 0, 8), end(0))),
+        expectRefused("unknown probe colour", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 0, 9), end(0))),
                 GuestLink.OP_PROBE);
         expectRefused("negative probe colour", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 0, -1), end(0))),
                 GuestLink.OP_PROBE);
-        expectRefused("unknown colour space", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8, 8), px, end(0))),
+        expectRefused("unknown colour space", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8, 9), px, end(0))),
                 GuestLink.OP_THUMBNAIL);
         expectRefused("colour space on a failure", (in, out) -> out.write(cat(reply(R, 3, 0, 0, 0, 0, 0, 1),
                 end(3))), GuestLink.OP_THUMBNAIL);
@@ -431,7 +431,7 @@ public final class HostChecks {
                 GuestLink.OP_THUMBNAIL);
         expectRefused("no trailer", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8), px)),
                 GuestLink.OP_THUMBNAIL);
-        expectRefused("trailer status 7", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8), px, end(7))),
+        expectRefused("unknown trailer status 9", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8), px, end(9))),
                 GuestLink.OP_THUMBNAIL);
         expectRefused("cut pixels", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8), new byte[5])),
                 GuestLink.OP_THUMBNAIL);
@@ -443,7 +443,7 @@ public final class HostChecks {
             }
         }, GuestLink.OP_THUMBNAIL);
         expectRefused("silent VM", (in, out) -> Thread.sleep(4000), GuestLink.OP_THUMBNAIL);
-        expectRefused("unknown status", (in, out) -> out.write(cat(reply(R, 7, 0, 0, 0, 0, 0), end(7))),
+        expectRefused("unknown status", (in, out) -> out.write(cat(reply(R, 9, 0, 0, 0, 0, 0), end(9))),
                 GuestLink.OP_PROBE);
         expectRefused("failure with values", (in, out) -> out.write(cat(reply(R, 3, 1, 5, 5, 0, 0), end(3))),
                 GuestLink.OP_PROBE);
@@ -955,6 +955,12 @@ public final class HostChecks {
             GuestLink link = connect(small, deadline);
             mLatest[small ? 1 : 0] = link;
             return new Decoder.Connection(link, generation, mReused);
+        }
+
+        @Override public synchronized boolean probe(boolean small, int expected, long deadline) throws IOException {
+            if (!mRunning || generation != expected) return false;
+            link(small, deadline).link.ping(deadline);
+            return mRunning && generation == expected;
         }
 
         private GuestLink connect(boolean small, long deadline) throws IOException {
@@ -2477,6 +2483,8 @@ public final class HostChecks {
         }
         formatChecks(link, images);
         regionChecks(link, images);
+        gainRegionChecks(link);
+        frameWindowChecks(link);
         mirrorChecks(link, images);
         link.close();
         // The broker serves the next connection.
@@ -2495,6 +2503,131 @@ public final class HostChecks {
      * mean of its blocks, so a few levels for JPEG, none for PNG). Tile times of a 50 MP photo, and a region outside
      * the image refused.
      */
+    /**
+     * Gain pixels from the real VM program: the whole gain image at the base's scale (OP_GAINMAP), regions of it
+     * clipped to it (OP_GAIN_REGION: a one-row and a one-column region give its stored size, as the gate asks them),
+     * greyscale gain images marked, and a region outside the gain image refused.
+     */
+    static void gainRegionChecks(GuestLink link) throws Exception {
+        for (boolean grey : new boolean[] {true, false}) {
+            byte[] f = ultraHdr(640, 480, 320, 240, new byte[0], grey);
+            String what = "broker gain " + (grey ? "grey" : "colour") + " ";
+            GuestLink.Answer whole = link.gainmap(f, f.length, 640, 480, now() + 30000);
+            check(what + "whole at the base's scale", whole.status == GuestLink.OK && whole.width == 320
+                    && whole.height == 240 && whole.gainMono == grey, show(whole) + " grey " + whole.gainMono);
+            GuestLink.Answer half = link.gainmap(f, f.length, 320, 240, now() + 30000);
+            check(what + "whole at half the base's scale", half.status == GuestLink.OK && half.width == 160
+                    && half.height == 120, show(half));
+            GuestLink.Answer row = link.gainRegion(f, f.length, 0, 0, 640, 1, 1, now() + 30000);
+            GuestLink.Answer column = link.gainRegion(f, f.length, 0, 0, 1, 480, 1, now() + 30000);
+            check(what + "edges clipped to the gain image", row.status == GuestLink.OK && row.width == 320
+                    && row.height == 1 && column.status == GuestLink.OK && column.width == 1 && column.height == 240
+                    && row.gainMono == grey && column.gainMono == grey, show(row) + ", " + show(column));
+            GuestLink.Answer part = link.gainRegion(f, f.length, 100, 50, 200, 100, 2, now() + 30000);
+            boolean same = part.status == GuestLink.OK && part.width == 100 && part.height == 50;
+            for (int i = 0; same && i < part.pixels.length; i += 4) {
+                same = part.pixels[i + 3] == (byte) 255
+                        && (!grey || (part.pixels[i] == part.pixels[i + 1] && part.pixels[i] == part.pixels[i + 2]));
+            }
+            check(what + "region sampled by 2, opaque" + (grey ? ", R = G = B" : ""), same, show(part));
+            GuestLink.Answer outside = link.gainRegion(f, f.length, 320, 0, 10, 10, 1, now() + 30000);
+            check(what + "region outside the gain image refused", outside.status == GuestLink.INVALID,
+                    show(outside));
+        }
+        byte[] plain = jpegOf(new java.awt.image.BufferedImage(64, 64, java.awt.image.BufferedImage.TYPE_INT_RGB));
+        GuestLink.Answer none = link.gainRegion(plain, plain.length, 0, 0, 64, 1, 1, now() + 30000);
+        check("broker gain region of a JPEG without a gain map refused", none.status == GuestLink.INVALID,
+                show(none));
+    }
+
+    // An animated GIF of n frames of w x h, frame i a solid colour that names it (red i % 256, green i / 256).
+    static byte[] animatedGif(int w, int h, int n) throws IOException {
+        javax.imageio.ImageWriter writer = javax.imageio.ImageIO.getImageWritersByFormatName("gif").next();
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (javax.imageio.stream.ImageOutputStream ios = javax.imageio.ImageIO.createImageOutputStream(out)) {
+            writer.setOutput(ios);
+            writer.prepareWriteSequence(null);
+            for (int i = 0; i < n; i++) {
+                java.awt.image.BufferedImage frame = new java.awt.image.BufferedImage(w, h,
+                        java.awt.image.BufferedImage.TYPE_INT_RGB);
+                java.awt.Graphics2D g = frame.createGraphics();
+                g.setColor(new java.awt.Color(i % 256, i / 256, 0));
+                g.fillRect(0, 0, w, h);
+                g.dispose();
+                javax.imageio.metadata.IIOMetadata meta = writer.getDefaultImageMetadata(
+                        javax.imageio.ImageTypeSpecifier.createFromRenderedImage(frame), null);
+                String format = meta.getNativeMetadataFormatName();
+                javax.imageio.metadata.IIOMetadataNode root =
+                        (javax.imageio.metadata.IIOMetadataNode) meta.getAsTree(format);
+                javax.imageio.metadata.IIOMetadataNode control = new javax.imageio.metadata.IIOMetadataNode(
+                        "GraphicControlExtension");
+                control.setAttribute("disposalMethod", "none");
+                control.setAttribute("userInputFlag", "FALSE");
+                control.setAttribute("transparentColorFlag", "FALSE");
+                control.setAttribute("delayTime", "4");
+                control.setAttribute("transparentColorIndex", "0");
+                root.appendChild(control);
+                meta.setFromTree(format, root);
+                writer.writeToSequence(new javax.imageio.IIOImage(frame, null, meta), null);
+            }
+            writer.endWriteSequence();
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * Windows of frames from the real VM program: the frames asked for (each names its index by its colour), the
+     * echo and total, the last window short, every window at the same size, past the end refused.
+     */
+    static void frameWindowChecks(GuestLink link) throws Exception {
+        byte[] gif = animatedGif(64, 48, 300);
+        GuestLink.Answer all = link.frames(gif, gif.length, 64, 48, now() + 30000);
+        check("broker frames: every frame of 300", all.status == GuestLink.OK && all.extra == 300, show(all));
+        for (int[] c : new int[][] {{0, 40}, {100, 50}, {280, 50}, {299, 1}}) {
+            GuestLink.Answer a = link.frames(gif, gif.length, 64, 48, c[0], c[1], now() + 30000);
+            int n = Math.min(c[1], 300 - c[0]);
+            boolean named = a.status == GuestLink.OK && a.pixels != null;
+            for (int i = 0; named && i < n; i++) {
+                int at = i * 64 * 48 * 4;
+                int index = c[0] + i;
+                named = Math.abs((a.pixels[at] & 255) - index % 256) <= 2 && Math.abs((a.pixels[at + 1] & 255) - index / 256) <= 2;
+            }
+            check("broker frames: window " + c[0] + "+" + c[1], named && a.extra == n && a.width == 64
+                    && a.height == 48 && a.firstFrame == c[0] && a.totalFrames == 300 && a.durations.length == n
+                    && a.durations[0] == 40, show(a) + " first " + a.firstFrame + " total " + a.totalFrames);
+        }
+        GuestLink.Answer past = link.frames(gif, gif.length, 64, 48, 300, 4, now() + 30000);
+        check("broker frames: a window past the end refused", past.status == GuestLink.INVALID, show(past));
+        // A long animation at full size: its windows are not scaled to fit every frame in one reply.
+        byte[] big = animatedGif(640, 480, 120);
+        GuestLink.Answer bigAll = link.frames(big, big.length, 640, 480, now() + 30000);
+        GuestLink.Answer bigWindow = link.frames(big, big.length, 640, 480, 100, 120, now() + 30000);
+        check("broker frames: windows of a long animation keep the full size", bigWindow.status == GuestLink.OK
+                && bigWindow.width == 640 && bigWindow.height == 480 && bigWindow.extra == 20
+                && bigAll.status == GuestLink.OK && bigAll.width < 640, show(bigWindow) + ", every frame " + show(bigAll));
+        // Past the every-frame limit: a window of a 9000-frame animation, its frames named by their colour.
+        byte[] longGif = animatedGif(4, 4, 9000);
+        GuestLink.Answer late = link.frames(longGif, longGif.length, 4, 4, 8990, 10, now() + 60000);
+        boolean lateNamed = late.status == GuestLink.OK && late.extra == 10 && late.totalFrames == 9000;
+        for (int i = 0; lateNamed && i < 10; i++) {
+            int index = 8990 + i, at = i * 4 * 4 * 4;
+            lateNamed = Math.abs((late.pixels[at] & 255) - index % 256) <= 2
+                    && Math.abs((late.pixels[at + 1] & 255) - index / 256) <= 2;
+        }
+        check("broker frames: a late window of 9000 frames", lateNamed, show(late) + " total " + late.totalFrames);
+        // A frame above 8 MiPix at full size, in bands: the first band and the last, rows of the same frame.
+        byte[] huge = animatedGif(4096, 2304, 3);
+        int rows = GuestLink.framesBandRows(4096);
+        GuestLink.Answer top = link.frames(huge, huge.length, 4096, 2304, 1, 1, 1, now() + 60000);
+        GuestLink.Answer rest = link.frames(huge, huge.length, 4096, 2304, 1, 1, rows + 1, now() + 60000);
+        check("broker frames: bands of a 4096x2304 frame at full size", top.status == GuestLink.OK
+                && top.width == 4096 && top.height == rows && top.frameHeight == 2304 && rest.status == GuestLink.OK
+                && rest.height == 2304 - rows && rest.frameHeight == 2304 && (top.pixels[0] & 255) == 1
+                && (rest.pixels[0] & 255) == 1, show(top) + ", " + show(rest));
+        GuestLink.Answer pastBand = link.frames(huge, huge.length, 4096, 2304, 1, 1, 2305, now() + 60000);
+        check("broker frames: a band below the frame refused", pastBand.status == GuestLink.INVALID, show(pastBand));
+    }
+
     static void regionChecks(GuestLink link, java.io.File images) throws Exception {
         String[][] cases = {
             {"photo12.jpg", "1000", "800", "512", "384", "1", "4"},
@@ -2706,6 +2839,12 @@ public final class HostChecks {
             return new Decoder.Connection(mLinks[lane], generation, mReused[lane]);
         }
 
+        @Override public synchronized boolean probe(boolean small, int expected, long deadline) throws IOException {
+            if (mStopped || generation != expected) return false;
+            link(small, deadline).link.ping(deadline);
+            return !mStopped && generation == expected;
+        }
+
         @Override public synchronized void stop() {
             stops++;
             mStopped = true;
@@ -2788,15 +2927,24 @@ public final class HostChecks {
      * with hdrgm XMP, and extra segments in the photo's header.
      */
     static byte[] ultraHdr(int w, int h, int gw, int gh, byte[] extra) throws IOException {
+        return ultraHdr(w, h, gw, gh, extra, true);
+    }
+
+    // As above, with a colour gain map unless grey.
+    static byte[] ultraHdr(int w, int h, int gw, int gh, byte[] extra, boolean grey) throws IOException {
         java.awt.image.BufferedImage photo = new java.awt.image.BufferedImage(w, h,
                 java.awt.image.BufferedImage.TYPE_INT_RGB);
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) photo.setRGB(x, y, (x * 255 / w) << 16 | (y * 255 / h) << 8 | 128);
         }
-        java.awt.image.BufferedImage map = new java.awt.image.BufferedImage(gw, gh,
-                java.awt.image.BufferedImage.TYPE_BYTE_GRAY);
+        java.awt.image.BufferedImage map = new java.awt.image.BufferedImage(gw, gh, grey
+                ? java.awt.image.BufferedImage.TYPE_BYTE_GRAY : java.awt.image.BufferedImage.TYPE_INT_RGB);
         for (int y = 0; y < gh; y++) {
-            for (int x = 0; x < gw; x++) map.getRaster().setSample(x, y, 0, (x + y) * 255 / (gw + gh));
+            for (int x = 0; x < gw; x++) {
+                int v = (x + y) * 255 / (gw + gh);
+                if (grey) map.getRaster().setSample(x, y, 0, v);
+                else map.setRGB(x, y, v << 16 | (255 - v) << 8 | 128);
+            }
         }
         byte[] g = jpegOf(map);
         byte[] gain = cat(java.util.Arrays.copyOf(g, 2),
@@ -3112,6 +3260,7 @@ public final class HostChecks {
         restartChecks();
         IsolationChecks.run();
         OwnerChecks.run();
+        ExportRunChecks.run();
         ExportChecks.run();
         TurnChecks.run();
         CleanupChecks.run();
@@ -3125,6 +3274,22 @@ public final class HostChecks {
         VmRunsChecks.run();
         GuestVmChecks.run();
         MediaCloneChecks.run();
+        HealthChecks.run();
+        LaunchChecks.run();
+        FutureOutcomeChecks.run();
+        LifecycleDiagnosticsChecks.run();
+        OnwardDeadlineChecks.run();
+        LifecycleChecks.run();
+        LinkOpenChecks.run();
+        LedgerZeroChecks.run();
+        CacheHandoffChecks.run();
+        WideReplyChecks.run();
+        PartialReplyChecks.run();
+        StraightReplyChecks.run();
+        CustomColourReplyChecks.run();
+        GainReplyChecks.run();
+        FrameWindowChecks.run();
+        WideHandleChecks.run();
         System.out.println("DONE pass=" + sPass + " fail=" + sFail + " in " + (System.nanoTime() - T0) / 1000000
                 + " ms");
         System.exit(sFail == 0 ? 0 : 1);

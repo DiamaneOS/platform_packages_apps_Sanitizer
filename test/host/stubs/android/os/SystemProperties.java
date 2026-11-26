@@ -18,6 +18,7 @@ package android.os;
 
 /** Host checks only: no device properties. */
 public final class SystemProperties {
+    public static String get(String key, String fallback) { return fallback; }
     public static boolean getBoolean(String key, boolean fallback) { return fallback; }
     public static int getInt(String key, int fallback) { return fallback; }
     public static long getLong(String key, long fallback) { return fallback; }

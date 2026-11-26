@@ -51,6 +51,7 @@ final class VmRunsChecks {
             inCallback.await(5, TimeUnit.SECONDS);
             VmRuns.sBeforeEndForTest = null;
             runs.stopping();
+            runs.ended(first, null);
             int second = runs.begin();
             go.countDown();
             callback.join(5000);
@@ -70,6 +71,7 @@ final class VmRunsChecks {
             int old = last;
             Thread late = new Thread(() -> many.ended(old, null));
             many.stopping();
+            many.ended(old, null);
             last = many.begin();
             late.start();
             late.join(1000);
@@ -78,6 +80,7 @@ final class VmRunsChecks {
         // An end this service asked for is not one on its own, and the current start's own end stops it.
         many.stopping();
         boolean asked = !many.endedOnItsOwn(last, 0) && !many.running();
+        many.ended(last, null);
         int crashed = many.begin();
         many.ended(crashed, "VM error 3: panic");
         boolean own = many.endedOnItsOwn(crashed, 0) && !many.running() && many.lastError().contains("panic");
@@ -89,8 +92,10 @@ final class VmRunsChecks {
         VmRuns two = new VmRuns();
         int s1 = two.begin();
         two.stopping();
-        two.begin();
+        two.ended(s1, null);
+        int s2 = two.begin();
         two.stopping();
+        two.ended(s2, null);
         int s3 = two.begin();
         two.ended(s3, "VM error 3: panic");
         two.ended(s1, null);
@@ -102,6 +107,7 @@ final class VmRunsChecks {
 
         stopIfCurrent();
         linkIdentity();
+        endBeforeSend();
     }
 
     // A request on the big lane loses the VM (it ended on its own). While its handler asks how the start ended, the
@@ -154,4 +160,30 @@ final class VmRunsChecks {
                 "status " + r.status + ", captured " + r.sentTo() + ", attributed VM failure " + r.vmDown
                 + ", running " + vm.isRunning() + ", stops " + vm.stops + ", generation " + vm.generation());
     }
+    static void endBeforeSend() throws Exception {
+        HostChecks.FakeVm vm = new HostChecks.FakeVm();
+        vm.always = HostChecks.thumbOk(8, 8);
+        Scheduler.Clock clock = () -> System.nanoTime() / 1000000;
+        Decoder d = new Decoder(vm, clock);
+        Decoder.sLinkedForTest = link -> {
+            Decoder.sLinkedForTest = null;
+            vm.died();
+            vm.startedAgain();
+            link.close();
+        };
+        byte[] file = {82, 7};
+        d.reserve("0/not-sent", file.length);
+        Decoder.Request first = HostChecks.taken(d.run(new Decoder.Request(GuestLink.OP_THUMBNAIL, 8, 8,
+                file, file.length, file.length, "0/not-sent", true, clock.now() + 3000).forUser(0)));
+        d.reserve("0/not-sent", file.length);
+        Decoder.Request next = HostChecks.taken(d.run(new Decoder.Request(GuestLink.OP_THUMBNAIL, 8, 8,
+                file, file.length, file.length, "0/not-sent", true, clock.now() + 3000).forUser(0)));
+        d.clearCache();
+        check("vm attribution: a real end before the first write never quarantines the unsent image",
+                !first.died && !first.vmDown && next.status == GuestLink.OK && vm.stops == 0
+                && HostChecks.idleHeld(d) == 0,
+                "first died " + first.died + ", vm down " + first.vmDown + ", next " + next.status
+                + ", stops " + vm.stops + ", held " + d.held());
+    }
+
 }

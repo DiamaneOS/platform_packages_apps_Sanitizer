@@ -84,6 +84,18 @@ final class DebugBuild {
         return debuggable();
     }
 
+    // Root selects one transient startup phase for the runtime proof, never honored on a user build.
+    static final String FAIL_START = "debug.diamaneos.decoder.fail_start";
+
+    static String[] startupFaultParams() {
+        if (!debuggable()) return new String[0];
+        String phase = SystemProperties.get(FAIL_START, "");
+        if ("before-handler".equals(phase)) return new String[] {"diamaneos.debug.fail_before_handler"};
+        if ("create".equals(phase)) return new String[] {"diamaneos.debug.fail_create"};
+        if ("before-child".equals(phase)) return new String[] {"diamaneos.debug.fail_spawn"};
+        return new String[0];
+    }
+
     /** Debuggable builds only: whether a test holds the decoder VM down now. Never on a user build. */
     static boolean vmHeldDown() {
         if (!debuggable()) return false;
