@@ -141,7 +141,7 @@ public final class HostChecks {
             });
             vm.start();
             Socket client = new Socket(LOOPBACK, server.getLocalPort());
-            GuestLink link = new GuestLink(new SocketChannel(client));
+            GuestLink link = new GuestLink(new SocketChannel(client), false);
             long start = now();
             long deadline = start + deadlineMillis;
             byte[] file = {(byte) 0xff, (byte) 0xd8, (byte) 0xff, 0};
@@ -222,7 +222,8 @@ public final class HostChecks {
         }
         if (a.format < GuestLink.FORMAT_JPEG || a.format > GuestLink.FORMAT_WBMP) return "format";
         if (op == GuestLink.OP_FRAMES) {
-            if (a.format != GuestLink.FORMAT_GIF && a.format != GuestLink.FORMAT_WEBP) return "frames format";
+            if (a.format != GuestLink.FORMAT_GIF && a.format != GuestLink.FORMAT_WEBP
+                    && a.format != GuestLink.FORMAT_HEIF && a.format != GuestLink.FORMAT_AVIF) return "frames format";
             if (a.width < 1 || a.height < 1 || a.width > maxW || a.height > maxH) return "size";
             if (a.extra < 1 || a.extra > GuestLink.MAX_FRAMES || a.durations == null || a.durations.length != a.extra) {
                 return "frame count";
@@ -276,7 +277,7 @@ public final class HostChecks {
         } else {
             fail("control thumbnail", String.valueOf(ok));
         }
-        // The colour space: Display P3 on a thumbnail is fine, anything else, or on another answer, breaks the link.
+        // Named colour tags are retained on successful image replies and rejected everywhere else.
         Object p3 = stub((in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8, GuestLink.COLOR_DISPLAY_P3), px,
                 end(0))), GuestLink.OP_THUMBNAIL, 2, 1, 2000);
         if (p3 instanceof GuestLink.Answer && ((GuestLink.Answer) p3).colorSpace == GuestLink.COLOR_DISPLAY_P3) {
@@ -284,7 +285,24 @@ public final class HostChecks {
         } else {
             fail("stub thumbnail in Display P3", String.valueOf(p3));
         }
-        expectRefused("unknown colour space", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8, 2), px, end(0))),
+        for (int tag = GuestLink.COLOR_SRGB; tag <= GuestLink.COLOR_LINEAR_SRGB; tag++) {
+            final int color = tag;
+            Object image = stub((in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8, color), px, end(0))),
+                    GuestLink.OP_THUMBNAIL, 2, 1, 2000);
+            if (image instanceof GuestLink.Answer && ((GuestLink.Answer) image).colorSpace == color) {
+                pass("named thumbnail colour " + color, "");
+            } else fail("named thumbnail colour " + color, String.valueOf(image));
+            Object probe = stub((in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 0, color), end(0))),
+                    GuestLink.OP_PROBE, 0, 0, 2000);
+            if (probe instanceof GuestLink.Answer && ((GuestLink.Answer) probe).colorSpace == color) {
+                pass("named probe colour " + color, "");
+            } else fail("named probe colour " + color, String.valueOf(probe));
+        }
+        expectRefused("unknown probe colour", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 0, 8), end(0))),
+                GuestLink.OP_PROBE);
+        expectRefused("negative probe colour", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 0, -1), end(0))),
+                GuestLink.OP_PROBE);
+        expectRefused("unknown colour space", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8, 8), px, end(0))),
                 GuestLink.OP_THUMBNAIL);
         expectRefused("colour space on a failure", (in, out) -> out.write(cat(reply(R, 3, 0, 0, 0, 0, 0, 1),
                 end(3))), GuestLink.OP_THUMBNAIL);
@@ -320,6 +338,21 @@ public final class HostChecks {
                 gainPayload), px, gainBlock(1, 1, nan), opaqueGain, end(0))), GuestLink.OP_THUMBNAIL);
         expectRefused("gain map not opaque", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, gainPayload), px,
                 gainBlock(1, 1, gainParams()), new byte[] {9, 9, 9, 8}, end(0))), GuestLink.OP_THUMBNAIL);
+        // A worker that failed before or during its gain block: the broker kept the promised length with zeros and
+        // the trailer has the verdict. The rest is read past unseen and the verdict answered. Zeros with an OK trailer
+        // break the link.
+        for (int verdict : new int[] {GuestLink.INVALID, GuestLink.INTERNAL, GuestLink.BUSY}) {
+            Object late = stub((in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, gainPayload), new byte[8],
+                    new byte[GuestLink.GAIN_BLOCK_BYTES + 4], end(verdict))), GuestLink.OP_THUMBNAIL, 2, 1, 2000);
+            if (late instanceof GuestLink.Answer && ((GuestLink.Answer) late).status == verdict
+                    && ((GuestLink.Answer) late).pixels == null) {
+                pass("stub late failure in the gain block, trailer " + verdict, "");
+            } else {
+                fail("stub late failure in the gain block, trailer " + verdict, String.valueOf(late));
+            }
+        }
+        expectRefused("zeros for a gain block with an OK trailer", (in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0,
+                gainPayload), new byte[8], new byte[GuestLink.GAIN_BLOCK_BYTES + 4], end(0))), GuestLink.OP_THUMBNAIL);
         // Frames: two 1x1 frames with their times and a loop count, checked like a thumbnail's pixels.
         byte[] two = ByteBuffer.allocate(4 + 2 * 8).order(ByteOrder.LITTLE_ENDIAN).putInt(3).putInt(100)
                 .put(new byte[] {1, 2, 3, 4}).putInt(40).put(new byte[] {5, 6, 7, 8}).array();
@@ -332,8 +365,30 @@ public final class HostChecks {
         } else {
             fail("stub frames", String.valueOf(fr));
         }
+        for (int encoded : new int[] {0, 10, 19, 655350, GuestLink.MAX_FRAME_MILLIS}) {
+            byte[] timed = two.clone();
+            ByteBuffer.wrap(timed).order(ByteOrder.LITTLE_ENDIAN).putInt(4, encoded);
+            Object value = stub((in, out) -> out.write(cat(reply(R, 0, GuestLink.FORMAT_GIF, 1, 1,
+                    2, timed.length), timed, end(0))), GuestLink.OP_FRAMES, 2, 1, 2000);
+            if (value instanceof GuestLink.Answer && ((GuestLink.Answer) value).durations[0] == encoded
+                    && broken(value, GuestLink.OP_FRAMES, 2, 1) == null) {
+                pass("encoded frame duration " + encoded, "");
+            } else {
+                fail("encoded frame duration " + encoded, String.valueOf(value));
+            }
+        }
+        for (int format : new int[] {GuestLink.FORMAT_HEIF, GuestLink.FORMAT_AVIF}) {
+            Object value = stub((in, out) -> out.write(cat(reply(R, 0, format, 1, 1,
+                    2, two.length), two, end(0))), GuestLink.OP_FRAMES, 2, 1, 2000);
+            if (value instanceof GuestLink.Answer && ((GuestLink.Answer) value).format == format
+                    && broken(value, GuestLink.OP_FRAMES, 2, 1) == null) {
+                pass("sequence frame format " + format, "");
+            } else {
+                fail("sequence frame format " + format, String.valueOf(value));
+            }
+        }
         byte[] slow = two.clone();
-        ByteBuffer.wrap(slow).order(ByteOrder.LITTLE_ENDIAN).putInt(4, 70000);
+        ByteBuffer.wrap(slow).order(ByteOrder.LITTLE_ENDIAN).putInt(4, GuestLink.MAX_FRAME_MILLIS + 1);
         expectRefused("frame longer than the limit", (in, out) -> out.write(cat(reply(R, 0, GuestLink.FORMAT_GIF, 1, 1,
                 2, slow.length), slow, end(0))), GuestLink.OP_FRAMES);
         expectRefused("frames of the wrong length", (in, out) -> out.write(cat(reply(R, 0, GuestLink.FORMAT_GIF, 1, 1,
@@ -462,7 +517,7 @@ public final class HostChecks {
                 }
             });
             vm.start();
-            GuestLink link = new GuestLink(new SocketChannel(new Socket(LOOPBACK, server.getLocalPort())));
+            GuestLink link = new GuestLink(new SocketChannel(new Socket(LOOPBACK, server.getLocalPort())), false);
             GuestLink.Answer a = link.call(GuestLink.OP_THUMBNAIL, 2, 1, GuestLink.source(big, big.length),
                     now() + 5000);
             vm.join(5000);
@@ -493,7 +548,7 @@ public final class HostChecks {
                 }
             });
             vm.start();
-            GuestLink link = new GuestLink(new SocketChannel(new Socket(LOOPBACK, server.getLocalPort())));
+            GuestLink link = new GuestLink(new SocketChannel(new Socket(LOOPBACK, server.getLocalPort())), false);
             Object r;
             try {
                 r = link.call(GuestLink.OP_THUMBNAIL, 2, 1, broken, now() + 3000);
@@ -923,10 +978,11 @@ public final class HostChecks {
                     @Override public void write(byte[] b, int off, int len, long deadline) {}
 
                     @Override public void close() {}
-                });
+                }, small);
             }
-            if (next instanceof byte[] && answerPings) return new GuestLink(new OpChannel((byte[]) next));
-            return new GuestLink(next instanceof byte[] ? new FakeChannel((byte[]) next) : (GuestLink.Channel) next);
+            if (next instanceof byte[] && answerPings) return new GuestLink(new OpChannel((byte[]) next), small);
+            return new GuestLink(next instanceof byte[] ? new FakeChannel((byte[]) next) : (GuestLink.Channel) next,
+                    small);
         }
 
         boolean answerPings; // a reply from the script answers a ping as a ping (the warm start after a restart)
@@ -1135,6 +1191,16 @@ public final class HostChecks {
 
     static byte[] thumbOk(int w, int h) {
         return cat(reply(GuestLink.REPLY_MAGIC, 0, 1, w, h, 0, w * h * 4), new byte[w * h * 4], end(0));
+    }
+
+    // An Ultra HDR thumbnail: opaque black base, its gain block and an opaque gain map.
+    static byte[] hdrReply(int w, int h, int gw, int gh) {
+        byte[] base = new byte[w * h * 4];
+        for (int i = 3; i < base.length; i += 4) base[i] = (byte) 255;
+        byte[] gain = new byte[gw * gh * 4];
+        for (int i = 3; i < gain.length; i += 4) gain[i] = (byte) 255;
+        return cat(reply(GuestLink.REPLY_MAGIC, 0, 1, w, h, 0, base.length + GuestLink.GAIN_BLOCK_BYTES + gain.length),
+                base, gainBlock(gw, gh, gainParams()), gain, end(0));
     }
 
     static Decoder.Request probe(Decoder d, byte[] file, String lane) {
@@ -2004,6 +2070,65 @@ public final class HostChecks {
         check("decoder: NO_ROOM is not cached", nb3.status == GuestLink.OK && d.held() == 0,
                 "status " + nb3.status + ", held " + d.held());
 
+        // The largest HDR reply the link takes fits an empty lane, so NO_ROOM always passes: a full-size base and the
+        // largest gain map are served. A larger gain map breaks the link instead of being refused for good.
+        int bw = 4096, bh = GuestLink.MAX_PIXELS / bw;
+        vm = new FakeVm();
+        vm.script.add(hdrReply(bw, bh, bw / 2, bh / 2));
+        vm.script.add(hdrReply(bw, bh, bw, bh));
+        d = new Decoder(vm, c);
+        Decoder.Request hdr = thumb(d, new byte[] {11}, bw, "z");
+        Decoder.Request tooBig = thumb(d, new byte[] {12}, bw, "z");
+        check("decoder: the largest HDR reply fits an empty lane", hdr.status == GuestLink.OK
+                && hdr.answer.gainWidth == bw / 2 && tooBig.status != Decoder.NO_ROOM && vm.stops == 1,
+                "status " + hdr.status + " then " + tooBig.status + ", stops " + vm.stops);
+        hdr.answer = null;
+        tooBig.answer = null;
+
+        // The small lane's worker decodes at most a megapixel (larger sources go on to the big lane), and its input
+        // stays held for that. A reply above a megapixel from the small lane breaks the link, before any budget check:
+        // the largest HDR reply with the retained input, and a base just over a megapixel.
+        for (boolean largest : new boolean[] {true, false}) {
+            vm = new FakeVm();
+            vm.lanes = true;
+            vm.smallScript.add(largest ? hdrReply(bw, bh, bw / 2, bh / 2) : thumbOk(1025, 1024));
+            vm.smallAlways = thumbOk(8, 8);
+            vm.always = thumbOk(8, 8);
+            d = new Decoder(vm, c);
+            Decoder.Request over = thumb(d, new byte[GuestLink.SMALL_INPUT_BYTES], bw, "s");
+            int stops = vm.stops;
+            over.answer = null;
+            check("decoder: a small-lane reply above a megapixel breaks the link" + (largest ? ", the largest HDR one"
+                    : ", a plain one"), over.status == Decoder.UNAVAILABLE && stops == 1 && idleHeld(d) == 0,
+                    "status " + over.status + ", stops " + stops + ", held " + d.held());
+        }
+
+        // BIG_LANE from the big lane breaks the link, also in the trailer after pixels the budget had no room for.
+        vm = new FakeVm();
+        vm.always = cat(reply(GuestLink.REPLY_MAGIC, 0, 1, 2048, 2048, 0, 2048 * 2048 * 4), new byte[2048 * 2048 * 4],
+                end(GuestLink.BIG_LANE));
+        d = new Decoder(vm, c);
+        d.reserve("h1", Decoder.MAX_LANE_BYTES);
+        d.reserve("h2", Decoder.MAX_LANE_BYTES);
+        d.reserve("h3", third);
+        Decoder.Request bigLaneEnd = thumb(d, new byte[] {15}, 2048, "y");
+        check("decoder: a refused reply's BIG_LANE trailer from the big lane breaks the link",
+                bigLaneEnd.status == Decoder.UNAVAILABLE && vm.stops == 1, "status " + bigLaneEnd.status + ", stops "
+                + vm.stops);
+
+        // A late HDR failure (zeros where the gain block was promised, the verdict in the trailer) is the file's
+        // answer: the VM stays, and the next request goes to the same VM start.
+        vm = new FakeVm();
+        vm.script.add(cat(reply(GuestLink.REPLY_MAGIC, 0, 1, 2, 1, 0, 8 + GuestLink.GAIN_BLOCK_BYTES + 4), new byte[8],
+                new byte[GuestLink.GAIN_BLOCK_BYTES + 4], end(GuestLink.INVALID)));
+        vm.script.add(thumbOk(2, 1));
+        d = new Decoder(vm, c);
+        Decoder.Request lateGain = thumb(d, new byte[] {13}, 2, "w");
+        Decoder.Request afterIt = thumb(d, new byte[] {14}, 2, "w");
+        check("decoder: a late HDR failure keeps the VM", lateGain.status == GuestLink.INVALID
+                && afterIt.status == GuestLink.OK && vm.stops == 0 && vm.generation == 1,
+                "status " + lateGain.status + " then " + afterIt.status + ", stops " + vm.stops);
+
         // A refusal is counted per kind and logged with its lane, the bytes asked and the bytes held, at most once
         // per REFUSAL_LOG_MILLIS, and the next line counts what was left out.
         java.util.List<String> lines = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -2181,7 +2306,7 @@ public final class HostChecks {
     }
 
     static void brokerChecks(String socket, java.io.File images) throws Exception {
-        GuestLink link = new GuestLink(new UnixChannel(socket));
+        GuestLink link = new GuestLink(new UnixChannel(socket), false);
         long t;
         GuestLink.Answer ping = link.ping(now() + 5000);
         if (ping.status == GuestLink.OK && ping.extra >= 1) pass("broker ping", ping.extra + " CPUs online");
@@ -2238,6 +2363,7 @@ public final class HostChecks {
             if (a.status == GuestLink.INTERNAL) pass("broker lockdown kills " + names[hook], ms + " ms");
             else fail("broker lockdown kills " + names[hook], show(a) + ", " + ms + " ms");
         }
+        arenaChecks(link, "");
         GuestLink.Answer colours = link.hook(7, now() + 30000);
         if (colours.status == GuestLink.INVALID) pass("broker refuses colours above alpha", "");
         else fail("broker refuses colours above alpha", show(colours));
@@ -2284,11 +2410,12 @@ public final class HostChecks {
         mirrorChecks(link, images);
         link.close();
         // The broker serves the next connection.
-        GuestLink again = new GuestLink(new UnixChannel(socket));
+        GuestLink again = new GuestLink(new UnixChannel(socket), false);
         GuestLink.Answer p2 = again.ping(now() + 5000);
         if (p2.status == 0) pass("broker second connection", ""); else fail("broker second connection", show(p2));
         again.close();
         smallLaneChecks(socket + ".small", images);
+        decoderBrokerChecks(socket);
     }
 
     /**
@@ -2481,12 +2608,190 @@ public final class HostChecks {
         return total / pixels.length;
     }
 
+    /** Decoder.Vm over the host program's two brokers. stop() drops the links, the next link() is a new generation. */
+    static final class BrokerVm implements Decoder.Vm {
+        private final String mSocket;
+        private final GuestLink[] mLinks = new GuestLink[2];
+        private final boolean[] mReused = new boolean[2];
+        private boolean mStopped;
+        int generation = 1;
+        int stops;
+
+        BrokerVm(String socket) {
+            mSocket = socket;
+        }
+
+        @Override public synchronized int generation() {
+            return generation;
+        }
+
+        @Override public synchronized GuestLink link(boolean small, long deadline) throws IOException {
+            if (mStopped) {
+                mStopped = false;
+                generation++;
+            }
+            int lane = small ? 1 : 0;
+            mReused[lane] = mLinks[lane] != null && !mLinks[lane].isBroken();
+            if (!mReused[lane]) mLinks[lane] = new GuestLink(new UnixChannel(small ? mSocket + ".small" : mSocket), small);
+            return mLinks[lane];
+        }
+
+        @Override public synchronized void stop() {
+            stops++;
+            mStopped = true;
+            dropLink(false);
+            dropLink(true);
+        }
+
+        @Override public synchronized boolean isRunning() {
+            return !mStopped;
+        }
+
+        @Override public synchronized boolean lastLinkReused(boolean small) {
+            return mReused[small ? 1 : 0];
+        }
+
+        @Override public synchronized void dropLink(boolean small) {
+            GuestLink l = mLinks[small ? 1 : 0];
+            if (l != null) l.close();
+            mLinks[small ? 1 : 0] = null;
+        }
+
+        @Override public boolean lanes() {
+            return true;
+        }
+
+        @Override public String cpus() {
+            return "host";
+        }
+
+        @Override public String lastError() {
+            return "";
+        }
+
+        @Override public boolean heldDown() {
+            return false;
+        }
+
+        @Override public boolean endedOnItsOwn(int generation, long waitMillis) {
+            return false;
+        }
+    }
+
+    static byte[] jpegOf(java.awt.image.BufferedImage im) throws IOException {
+        java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+        if (!javax.imageio.ImageIO.write(im, "jpg", o)) throw new IOException("no JPEG writer");
+        return o.toByteArray();
+    }
+
+    static byte[] segment(int marker, byte[] payload) {
+        int n = payload.length + 2;
+        return cat(new byte[] {(byte) 0xff, (byte) marker, (byte) (n >> 8), (byte) n}, payload);
+    }
+
+    static byte[] xmp(String description) {
+        return ("http://ns.adobe.com/xap/1.0/\0<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf="
+                + "\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:hdrgm="
+                + "\"http://ns.adobe.com/hdr-gain-map/1.0/\" hdrgm:Version=\"1.0\"" + description
+                + "/></rdf:RDF></x:xmpmeta>").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
+    // MPF: a TIFF header and one IFD with the version, the image count and two entries, the second the gain map at
+    // an offset from the TIFF header.
+    static byte[] mpf(int primaryLen, int gainOffset, int gainLen) {
+        ByteBuffer m = ByteBuffer.allocate(4 + 8 + 2 + 3 * 12 + 4 + 32).order(ByteOrder.LITTLE_ENDIAN);
+        m.put("MPF\0II*\0".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)).putInt(8).putShort((short) 3);
+        m.putShort((short) 0xb000).putShort((short) 7).putInt(4).put("0100".getBytes());
+        m.putShort((short) 0xb001).putShort((short) 4).putInt(1).putInt(2);
+        m.putShort((short) 0xb002).putShort((short) 7).putInt(32).putInt(8 + 2 + 3 * 12 + 4).putInt(0);
+        m.putInt(0x030000).putInt(primaryLen).putInt(0).putInt(0);
+        m.putInt(0).putInt(gainLen).putInt(gainOffset).putInt(0);
+        return m.array();
+    }
+
+    /**
+     * An Ultra HDR JPEG as vm/gainmap.cpp reads one: a w x h photo whose MPF directory lists a gw x gh grey gain map
+     * with hdrgm XMP, and extra segments in the photo's header.
+     */
+    static byte[] ultraHdr(int w, int h, int gw, int gh, byte[] extra) throws IOException {
+        java.awt.image.BufferedImage photo = new java.awt.image.BufferedImage(w, h,
+                java.awt.image.BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) photo.setRGB(x, y, (x * 255 / w) << 16 | (y * 255 / h) << 8 | 128);
+        }
+        java.awt.image.BufferedImage map = new java.awt.image.BufferedImage(gw, gh,
+                java.awt.image.BufferedImage.TYPE_BYTE_GRAY);
+        for (int y = 0; y < gh; y++) {
+            for (int x = 0; x < gw; x++) map.getRaster().setSample(x, y, 0, (x + y) * 255 / (gw + gh));
+        }
+        byte[] g = jpegOf(map);
+        byte[] gain = cat(java.util.Arrays.copyOf(g, 2),
+                segment(0xe1, xmp(" hdrgm:GainMapMax=\"2.5\" hdrgm:HDRCapacityMax=\"2.5\"")),
+                java.util.Arrays.copyOfRange(g, 2, g.length));
+        byte[] b = jpegOf(photo);
+        byte[] head = cat(java.util.Arrays.copyOf(b, 2), segment(0xe1, xmp("")), extra);
+        int tiffAt = head.length + 4 + 4;
+        int primaryLen = head.length + segment(0xe2, mpf(0, 0, 0)).length + b.length - 2;
+        return cat(head, segment(0xe2, mpf(primaryLen, primaryLen - tiffAt, gain.length)),
+                java.util.Arrays.copyOfRange(b, 2, b.length), gain);
+    }
+
+    /**
+     * Decoder over the real VM program: an HDR reply always fits the budget of an empty lane, and an image-local
+     * failure keeps the VM.
+     */
+    static void decoderBrokerChecks(String socket) throws Exception {
+        Decoder.Limits limits = Decoder.sLimits;
+        Decoder.sLimits = NO_IDLE_RESTARTS;
+        try {
+            BrokerVm vm = new BrokerVm(socket);
+            Decoder d = new Decoder(vm);
+            // A full-size gain map is scaled down to the largest one, so base and gain map fit one lane's budget.
+            byte[] full = ultraHdr(3072, 2048, 3072, 2048, new byte[0]);
+            Decoder.Request r = thumb(d, full, 4096, "0/hdr");
+            GuestLink.Answer a = r.answer;
+            check("broker decoder: HDR photo with a full-size gain map fits one reply", r.status == GuestLink.OK
+                    && a.width == 3072 && a.height == 2048 && a.gainWidth > 0
+                    && (long) a.gainWidth * a.gainHeight <= GuestLink.MAX_GAIN_PIXELS && vm.stops == 0,
+                    "status " + r.status + (a != null ? ", " + a.width + "x" + a.height + " gain " + a.gainWidth + "x"
+                    + a.gainHeight : "") + ", stops " + vm.stops);
+            r.answer = null;
+
+            // A worker that fails after its base pixels, where the gain block starts (the test program's hook text):
+            // the file's answer, the VM kept, and the next photo decoded in the same VM start.
+            byte[] text = "DiamaneOS test: no gain block".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+            Decoder.Request late = thumb(d, ultraHdr(640, 480, 160, 120, segment(0xfe, text)), 640, "0/hdr");
+            Decoder.Request next = thumb(d, ultraHdr(640, 480, 160, 120, new byte[0]), 640, "0/hdr");
+            check("broker decoder: a late HDR failure keeps the VM", late.status == GuestLink.INVALID
+                    && next.status == GuestLink.OK && next.answer.gainWidth == 160 && vm.stops == 0
+                    && vm.generation() == 1, "status " + late.status + " then " + next.status + ", stops " + vm.stops
+                    + ", generation " + vm.generation());
+        } finally {
+            Decoder.sLimits = limits;
+        }
+    }
+
+    /**
+     * A worker can reach only its own part of the arena: a write at its last byte works, a write just past it kills
+     * the worker (a compromised worker cannot take the other lane's memory).
+     */
+    static void arenaChecks(GuestLink link, String lane) throws IOException {
+        GuestLink.Answer inside = link.hook(8, now() + 30000);
+        GuestLink.Answer past = link.hook(9, now() + 30000);
+        if (inside.status == GuestLink.OK && inside.pixels[0] == 1 && past.status == GuestLink.INTERNAL) {
+            pass(lane + "broker worker reaches only its part of the arena", "");
+        } else {
+            fail(lane + "broker worker reaches only its part of the arena", "inside " + show(inside) + ", past "
+                    + show(past) + (past.pixels != null ? " written" : ""));
+        }
+    }
+
     /**
      * The real small lane (the host program's second broker, at the socket path and ".small"): icons are answered
      * there, and everything too large or too slow for it is answered BIG_LANE, never as a verdict on the file.
      */
     static void smallLaneChecks(String socket, java.io.File images) throws Exception {
-        GuestLink small = new GuestLink(new UnixChannel(socket));
+        GuestLink small = new GuestLink(new UnixChannel(socket), true);
         GuestLink.Answer ping = small.ping(now() + 5000);
         if (ping.status == GuestLink.OK) pass("small lane ping", ""); else fail("small lane ping", show(ping));
         byte[] icon = file(images, "test-rgba.png");
@@ -2523,6 +2828,7 @@ public final class HostChecks {
         a = small.frames(gif, gif.length, 64, 64, now() + 10000);
         if (a.status == GuestLink.BIG_LANE) pass("small lane: frames go to the big lane", "");
         else fail("small lane: frames go to the big lane", show(a));
+        arenaChecks(small, "small lane ");
         // seccomp's kill stays a kill there too (no detour through the big lane).
         a = small.hook(1, now() + 15000);
         if (a.status == GuestLink.INTERNAL) pass("small lane lockdown kills open", "");
@@ -2531,6 +2837,20 @@ public final class HostChecks {
         if (a.status == GuestLink.OK) pass("small lane answers after the limits", "");
         else fail("small lane answers after the limits", show(a));
         small.close();
+        // A worker that ignores the small lane's megapixel (a test hook): the broker refuses its reply, no pixels
+        // reach the service. The reply is read as it comes, on a connection of its own (a link that allows any size):
+        // the small lane serves one connection at a time.
+        java.awt.image.BufferedImage over = new java.awt.image.BufferedImage(1200, 1000,
+                java.awt.image.BufferedImage.TYPE_BYTE_GRAY);
+        byte[] overJpeg = cat(jpegOf(over), "DiamaneOS test: large on the small lane"
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        String overWhat = "small lane: a reply above a megapixel is refused by the broker";
+        try (GuestLink asItComes = new GuestLink(new UnixChannel(socket), false)) {
+            a = asItComes.thumbnail(overJpeg, overJpeg.length, 4096, 4096, now() + 10000);
+            if (a.status == GuestLink.INVALID) pass(overWhat, show(a)); else fail(overWhat, show(a));
+        } catch (IOException e) {
+            fail(overWhat, e.getMessage());
+        }
     }
 
     /**
@@ -2659,7 +2979,48 @@ public final class HostChecks {
         if (why == null) pass(what, show(a) + ", " + ms + " ms"); else fail(what, why + ": " + show(a) + ", " + ms + " ms");
     }
 
+    /** {@code file} with a last top-level box that claims far more bytes than follow, as a camera's debug trailer. */
+    private static byte[] withTrailer(byte[] file) {
+        byte[] text = "QTI Debug Metadata\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(file.length + 8 + text.length);
+        out.put(file).putInt(1364478240).put("Debu".getBytes(java.nio.charset.StandardCharsets.US_ASCII)).put(text);
+        return out.array();
+    }
+
+    /**
+     * A box past the end after the image's own boxes (the trailer Qualcomm cameras write after mdat, as in CTS
+     * heifimage_10bit.heic) leaves the picture whole: it decodes as without the trailer. A file cut inside mdat, so
+     * that the picture's bytes run past the end, is still refused.
+     */
+    private static void heifTrailers(GuestLink link, java.io.File fixture) throws IOException {
+        for (String[] c : new String[][] {{fixture.getName(), "512", "384"}}) {
+            byte[] plain = java.nio.file.Files.readAllBytes(fixture.toPath());
+            int w = Integer.parseInt(c[1]), h = Integer.parseInt(c[2]);
+            GuestLink.Answer base = link.thumbnail(plain, plain.length, w, h, 0, now() + 45000);
+            byte[] trailed = withTrailer(plain);
+            GuestLink.Answer a = link.thumbnail(trailed, trailed.length, w, h, 0, now() + 45000);
+            String what = "heif8 " + c[0] + " with a trailing box past the end decodes as without it";
+            if (base.status == GuestLink.OK && a.status == GuestLink.OK && a.width == w && a.height == h
+                    && java.util.Arrays.equals(base.pixels, a.pixels)) {
+                pass(what, show(a));
+            } else {
+                fail(what, show(a) + ", without " + show(base));
+            }
+            byte[] cut = java.util.Arrays.copyOf(plain, plain.length - 16);
+            GuestLink.Answer b = link.thumbnail(cut, cut.length, w, h, 0, now() + 45000);
+            if (b.status == GuestLink.INVALID) pass("heif8 " + c[0] + " cut inside mdat is refused", show(b));
+            else fail("heif8 " + c[0] + " cut inside mdat is refused", show(b) + ", expected INVALID");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        if (args.length == 3 && args[0].equals("heif8")) {
+            try (GuestLink link = new GuestLink(new UnixChannel(args[1]), false)) {
+                heifTrailers(link, new java.io.File(args[2]));
+            }
+            System.out.println("DONE pass=" + sPass + " fail=" + sFail);
+            System.exit(sFail == 0 ? 0 : 1);
+        }
         if (args.length >= 3 && args[0].equals("broker")) {
             brokerChecks(args[1], new java.io.File(args[2]));
             System.out.println("DONE pass=" + sPass + " fail=" + sFail);

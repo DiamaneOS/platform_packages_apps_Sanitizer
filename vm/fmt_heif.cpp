@@ -43,6 +43,7 @@
 #include "ihevc_defs.h"
 #include "ihevcd_cxa.h"
 #include "image.h"
+#include "heif_sequence.h"
 #include "iv.h"
 #include "ivd.h"
 #include "meta.h"
@@ -222,11 +223,14 @@ struct Track {
     uint32_t w, h;
     uint32_t samples;
     uint64_t offset, size;  // the first sample in the file
+    FrameTables sequence;
+    uint64_t trackDuration, segmentDuration;
+    bool editSeen, repeating;
 };
 
 struct File {
     Span data;
-    bool cut;  // the input ends inside a box (a probe)
+    bool cut;  // the input ends inside a box the image needs (moov), as in a probe that reads only the start
     uint32_t boxes;
     Item* items;
     uint32_t nItems;
@@ -482,10 +486,33 @@ bool parse_trak(File* f, Span body, Track* t) {
         if (b.type == fourcc("tkhd")) {
             Reader r = {b.body, 0, false};
             uint32_t version = r.u8();
+            if (version > 1) return false;
             r.skip(3);
             r.skip(version == 1 ? 16 : 8);
             t->id = r.u32();
+            if (r.u32() != 0) return false;
+            t->trackDuration = version == 1 ? r.u64() : r.u32();
             if (r.bad) return false;
+        } else if (b.type == fourcc("edts")) {
+            if (t->editSeen) return false;
+            BoxWalker edits = {b.body, 0, &f->boxes, false, false, false};
+            Box edit;
+            while (edits.next(&edit)) {
+                if (edit.type != fourcc("elst")) continue;
+                if (t->editSeen) return false;
+                t->editSeen = true;
+                Reader r = {edit.body, 0, false};
+                uint32_t version = r.u8();
+                uint32_t flags = static_cast<uint32_t>(r.un(3));
+                if (r.bad || (flags & ~1u) != 0) return false;
+                t->repeating = (flags & 1) != 0;
+                if (!t->repeating) continue;
+                if (version > 1 || r.u32() != 1) return false;
+                t->segmentDuration = version == 1 ? r.u64() : r.u32();
+                r.skip(version == 1 ? 12 : 8);
+                if (r.bad || t->segmentDuration == 0) return false;
+            }
+            if (edits.bad || !t->editSeen) return false;
         } else if (b.type == fourcc("tref")) {
             BoxWalker rw = {b.body, 0, &f->boxes, false, false, false};
             Box rb;
@@ -504,6 +531,13 @@ bool parse_trak(File* f, Span body, Track* t) {
                     uint32_t handler = r.u32();
                     picture = !r.bad && (handler == fourcc("pict") || handler == fourcc("vide") ||
                                          handler == fourcc("auxv"));
+                } else if (mb.type == fourcc("mdhd")) {
+                    Reader r = {mb.body, 0, false};
+                    uint32_t version = r.u8();
+                    if (version > 1) return false;
+                    r.skip(version == 1 ? 19 : 11);
+                    t->sequence.timescale = r.u32();
+                    if (r.bad) return false;
                 } else if (mb.type == fourcc("minf")) {
                     BoxWalker iw = {mb.body, 0, &f->boxes, false, false, false};
                     Box ib;
@@ -545,18 +579,30 @@ bool parse_trak(File* f, Span body, Track* t) {
             if (cw.bad) return false;
             haveEntry = t->config.p != nullptr;
         } else if (b.type == fourcc("stsz")) {
+            t->sequence.sizes = {b.body.p, static_cast<size_t>(b.body.n)};
             r.skip(4);
             uint32_t sampleSize = r.u32();
             t->samples = r.u32();
+            t->sequence.count = t->samples;
             t->size = sampleSize != 0 ? sampleSize : r.u32();
             if (r.bad || t->samples == 0) return false;
             haveSize = true;
         } else if (b.type == fourcc("stco") || b.type == fourcc("co64")) {
+            t->sequence.chunks = {b.body.p, static_cast<size_t>(b.body.n)};
+            t->sequence.wideChunks = b.type == fourcc("co64");
             r.skip(4);
             if (r.u32() == 0) return false;
             t->offset = b.type == fourcc("stco") ? r.u32() : r.u64();
             if (r.bad) return false;
             haveOffset = true;
+        } else if (b.type == fourcc("stsc")) {
+            t->sequence.runs = {b.body.p, static_cast<size_t>(b.body.n)};
+        } else if (b.type == fourcc("stts")) {
+            if (t->sequence.times.bytes != nullptr) return false;
+            t->sequence.times = {b.body.p, static_cast<size_t>(b.body.n)};
+        } else if (b.type == fourcc("ctts")) {
+            if (t->sequence.composition.bytes != nullptr) return false;
+            t->sequence.composition = {b.body.p, static_cast<size_t>(b.body.n)};
         }
     }
     if (sw.bad) return false;
@@ -609,9 +655,12 @@ bool parse_file(const uint8_t* data, size_t size, File* f) {
             if (moov) return false;
             moov = true;
             if (complete && !parse_moov(f, b.body)) return false;
+            if (!complete) f->cut = true;
         }
     }
-    f->cut = w.cut;
+    // A last box that runs past the end and is not ftyp, meta or moov (a camera's trailing debug data, the end of a
+    // cut download's mdat) leaves the image's own boxes complete: each item's and sample's bytes are checked against
+    // the end of the file when they are read, so a picture that is not all there is still refused.
     return !w.bad && ftyp && (meta || moov);
 }
 
@@ -965,15 +1014,13 @@ void hevc_close(Hevc* d) {
     d->nOut = 0;
 }
 
-bool hevc_mode(Hevc* d, IVD_VIDEO_DECODE_MODE_T mode) {
+bool hevc_mode(Hevc* d, IVD_VIDEO_DECODE_MODE_T mode, bool displayOrder = false) {
     ivd_ctl_set_config_ip_t ip = {};
     ivd_ctl_set_config_op_t op = {};
     ip.u4_disp_wd = 0;
     ip.e_frm_skip_mode = IVD_SKIP_NONE;
-    // Pictures come out in decode order: libhevc then keeps no extra pictures for reordering (it sizes its picture
-    // buffers as the SPS's DPB size plus its reorder depth in display order, plus one). A still picture has no
-    // order to restore.
-    ip.e_frm_out_mode = IVD_DECODE_FRAME_OUT;
+    // Still pictures use decode order. Sequences retain references and the codec's display order.
+    ip.e_frm_out_mode = displayOrder ? IVD_DISPLAY_FRAME_OUT : IVD_DECODE_FRAME_OUT;
     ip.e_vid_dec_mode = mode;
     ip.e_cmd = IVD_CMD_VIDEO_CTL;
     ip.e_sub_cmd = IVD_CMD_CTL_SETPARAMS;
@@ -990,6 +1037,47 @@ bool hevc_simple_ctl(Hevc* d, IVD_CONTROL_API_COMMAND_TYPE_T cmd) {
     ip.u4_size = sizeof(ip);
     op.u4_size = sizeof(op);
     return hevc_ctl(d->codec, &ip, &op);
+}
+
+bool hevc_picture(Hevc* d, uint32_t slot, const ivd_video_decode_op_t& op, Pic* pic) {
+    const iv_yuv_buf_t& f = op.s_disp_frm_buf;
+    if (slot >= d->nOut || !op.u4_output_present || f.u4_y_wd != d->w || f.u4_y_ht != d->h) return false;
+    uint8_t* out = d->out[slot];
+    size_t ysize = static_cast<size_t>(d->w) * d->h;
+    size_t csize = static_cast<size_t>((d->w + 1) / 2) * ((d->h + 1) / 2);
+    *pic = {};
+    pic->plane[0] = static_cast<const uint8_t*>(f.pv_y_buf);
+    pic->plane[1] = static_cast<const uint8_t*>(f.pv_u_buf);
+    pic->plane[2] = static_cast<const uint8_t*>(f.pv_v_buf);
+    pic->stride[0] = f.u4_y_strd;
+    pic->stride[1] = f.u4_u_strd;
+    pic->stride[2] = f.u4_v_strd;
+    pic->w = d->w;
+    pic->h = d->h;
+    pic->ssx = pic->ssy = 1;
+    uintptr_t begin = reinterpret_cast<uintptr_t>(out);
+    size_t total = ysize + 2 * csize;
+    for (uint32_t plane = 0; plane < 3; plane++) {
+        uint32_t width = plane == 0 ? d->w : (d->w + 1) / 2;
+        uint32_t height = plane == 0 ? d->h : (d->h + 1) / 2;
+        uintptr_t address = reinterpret_cast<uintptr_t>(pic->plane[plane]);
+        if (pic->stride[plane] < static_cast<ptrdiff_t>(width)) return false;
+        uint64_t bytes = static_cast<uint64_t>(height - 1) * pic->stride[plane] + width;
+        if (bytes > total || address < begin || address - begin > total - bytes) return false;
+    }
+    // The bitstream's colour description, for an image without colr.
+    ihevcd_cxa_ctl_get_vui_params_ip_t vip = {};
+    ihevcd_cxa_ctl_get_vui_params_op_t vop = {};
+    vip.e_cmd = IVD_CMD_VIDEO_CTL;
+    vip.e_sub_cmd = static_cast<IVD_CONTROL_API_COMMAND_TYPE_T>(IHEVCD_CXA_CMD_CTL_GET_VUI_PARAMS);
+    vip.u4_size = sizeof(vip);
+    vop.u4_size = sizeof(vop);
+    if (hevc_ctl(d->codec, &vip, &vop)) {
+        pic->stream.full = vop.u1_video_signal_type_present_flag && vop.u1_video_full_range_flag;
+        pic->stream.matrix = vop.u1_colour_description_present_flag ? vop.u1_matrix_coefficients : 2;
+        pic->stream.known = true;
+    }
+    return true;
 }
 
 bool hevc_decode(Hevc* d, const Hvcc& cfg, Span sample, uint32_t slot, Pic* pic) {
@@ -1045,35 +1133,84 @@ bool hevc_decode(Hevc* d, const Hvcc& cfg, Span sample, uint32_t slot, Pic* pic)
         used += std::max<size_t>(op.u4_num_bytes_consumed, 1);
         if (used > len) used = len;
     }
-    const iv_yuv_buf_t& f = op.s_disp_frm_buf;
-    if (!shown || f.u4_y_wd != d->w || f.u4_y_ht != d->h) return false;
-    *pic = {};
-    pic->plane[0] = static_cast<const uint8_t*>(f.pv_y_buf);
-    pic->plane[1] = static_cast<const uint8_t*>(f.pv_u_buf);
-    pic->plane[2] = static_cast<const uint8_t*>(f.pv_v_buf);
-    pic->stride[0] = f.u4_y_strd;
-    pic->stride[1] = f.u4_u_strd;
-    pic->stride[2] = f.u4_v_strd;
-    pic->w = d->w;
-    pic->h = d->h;
-    pic->ssx = pic->ssy = 1;
-    if (pic->plane[0] < out || pic->plane[0] >= out + ysize + 2 * csize || pic->stride[0] < static_cast<ptrdiff_t>(d->w) ||
-        pic->stride[1] < static_cast<ptrdiff_t>((d->w + 1) / 2)) {
-        return false;
+    return shown && hevc_picture(d, slot, op, pic);
+}
+
+
+struct HevcSequence {
+    uint8_t* stream = nullptr;
+    size_t length = 0, used = 0;
+    uint32_t next = 0, inputIndex = 0;
+    bool started = false, flushing = false;
+    ~HevcSequence() { arena_free(stream); }
+};
+
+bool hevc_next(Hevc* decoder, const Hvcc& config, Span file, const FrameSample* samples,
+               uint32_t count, HevcSequence* state, Pic* picture, uint32_t* index, bool* done) {
+    *done = false;
+    for (uint32_t calls = 0; calls < (count + 1) * 64; calls++) {
+        if (state->stream != nullptr && state->used == state->length) {
+            arena_free(state->stream);
+            state->stream = nullptr;
+        }
+        if (state->stream == nullptr && state->next < count) {
+            state->inputIndex = state->next++;
+            const FrameSample& sample = samples[state->inputIndex];
+            if (!annexb(config, {file.p + sample.offset, sample.size}, &state->stream, &state->length)) return false;
+            state->used = 0;
+            if (!state->started) {
+                if (!hevc_mode(decoder, IVD_DECODE_HEADER, true)) return false;
+                ivd_video_decode_ip_t ip = {};
+                ivd_video_decode_op_t op = {};
+                ip.e_cmd = IVD_CMD_VIDEO_DECODE;
+                ip.u4_size = sizeof(ip);
+                ip.u4_num_Bytes = static_cast<UWORD32>(state->length);
+                ip.pv_stream_buffer = state->stream;
+                op.u4_size = sizeof(op);
+                ihevcd_cxa_api_function(decoder->codec, &ip, &op);
+                if (op.u4_pic_wd != decoder->w || op.u4_pic_ht != decoder->h ||
+                    op.u4_num_bytes_consumed > state->length) return false;
+                state->used = op.u4_num_bytes_consumed;
+                if (!hevc_mode(decoder, IVD_DECODE_FRAME, true)) return false;
+                state->started = true;
+            }
+        }
+        bool flushing = state->stream == nullptr;
+        if (flushing && !state->flushing) {
+            if (!state->started || !hevc_simple_ctl(decoder, IVD_CMD_CTL_FLUSH)) return false;
+            state->flushing = true;
+        }
+        ivd_video_decode_ip_t ip = {};
+        ivd_video_decode_op_t op = {};
+        ip.e_cmd = IVD_CMD_VIDEO_DECODE;
+        ip.u4_size = sizeof(ip);
+        ip.u4_ts = state->inputIndex;
+        ip.u4_num_Bytes = flushing ? 0 : static_cast<UWORD32>(state->length - state->used);
+        ip.pv_stream_buffer = flushing ? nullptr : state->stream + state->used;
+        size_t ysize = static_cast<size_t>(decoder->w) * decoder->h;
+        size_t csize = static_cast<size_t>((decoder->w + 1) / 2) * ((decoder->h + 1) / 2);
+        ip.s_out_buffer.u4_num_bufs = 3;
+        ip.s_out_buffer.pu1_bufs[0] = decoder->out[0];
+        ip.s_out_buffer.pu1_bufs[1] = decoder->out[0] + ysize;
+        ip.s_out_buffer.pu1_bufs[2] = decoder->out[0] + ysize + csize;
+        ip.s_out_buffer.u4_min_out_buf_size[0] = static_cast<UWORD32>(ysize);
+        ip.s_out_buffer.u4_min_out_buf_size[1] = ip.s_out_buffer.u4_min_out_buf_size[2] = static_cast<UWORD32>(csize);
+        op.u4_size = sizeof(op);
+        ihevcd_cxa_api_function(decoder->codec, &ip, &op);
+        if ((op.u4_error_code & 0xff) == IVD_RES_CHANGED || op.u4_num_bytes_consumed > ip.u4_num_Bytes) return false;
+        state->used += op.u4_num_bytes_consumed;
+        if (op.u4_output_present) {
+            if (op.u4_ts >= count || !hevc_picture(decoder, 0, op, picture)) return false;
+            *index = op.u4_ts;
+            return true;
+        }
+        if (flushing) {
+            *done = true;
+            return true;
+        }
+        if (op.u4_num_bytes_consumed == 0) return false;
     }
-    // The bitstream's colour description, for an image without colr.
-    ihevcd_cxa_ctl_get_vui_params_ip_t vip = {};
-    ihevcd_cxa_ctl_get_vui_params_op_t vop = {};
-    vip.e_cmd = IVD_CMD_VIDEO_CTL;
-    vip.e_sub_cmd = static_cast<IVD_CONTROL_API_COMMAND_TYPE_T>(IHEVCD_CXA_CMD_CTL_GET_VUI_PARAMS);
-    vip.u4_size = sizeof(vip);
-    vop.u4_size = sizeof(vop);
-    if (hevc_ctl(d->codec, &vip, &vop)) {
-        pic->stream.full = vop.u1_video_signal_type_present_flag && vop.u1_video_full_range_flag;
-        pic->stream.matrix = vop.u1_colour_description_present_flag ? vop.u1_matrix_coefficients : 2;
-        pic->stream.known = true;
-    }
-    return true;
+    return false;
 }
 
 void dav1d_quiet(void*, const char*, va_list) {}
@@ -1083,6 +1220,8 @@ struct Av1 {
     uint32_t w, h;
     Dav1dPicture pics[kMaxGridColumns];  // one per column
     bool held[kMaxGridColumns];
+    bool sequenceStarted;
+    uint8_t* sequenceData;
 };
 
 bool av1_open(Av1* d, uint32_t w, uint32_t h) {
@@ -1107,20 +1246,32 @@ void av1_release(Av1* d, uint32_t slot) {
 void av1_close(Av1* d) {
     for (uint32_t i = 0; i < kMaxGridColumns; i++) av1_release(d, i);
     if (d->c != nullptr) dav1d_close(&d->c);
+    arena_free(d->sequenceData);
+    d->sequenceData = nullptr;
 }
 
 void no_free(const uint8_t*, void*) {}
 
-bool av1_decode(Av1* d, Span sample, uint32_t slot, Pic* pic) {
+bool av1_decode(Av1* d, Span sample, uint32_t slot, Pic* pic, bool sequential = false,
+                Span config = {nullptr, 0}) {
     if (slot >= kMaxGridColumns) return false;
     av1_release(d, slot);
     // The size the sequence header promises, before the decoder allocates anything for it.
-    Dav1dSequenceHeader seq;
-    if (dav1d_parse_sequence_header(&seq, sample.p, sample.n) != 0 || seq.max_width > static_cast<int>(d->w) ||
-        seq.max_height > static_cast<int>(d->h)) {
-        return false;
+    if (!sequential || !d->sequenceStarted) {
+        Dav1dSequenceHeader seq;
+        bool header = dav1d_parse_sequence_header(&seq, sample.p, sample.n) == 0;
+        if (!header && sequential && config.n > 4 && config.n <= (1u << 20) && sample.n <= kMaxBufferedBytes) {
+            size_t prefix = static_cast<size_t>(config.n - 4);
+            d->sequenceData = static_cast<uint8_t*>(arena_alloc(prefix + static_cast<size_t>(sample.n)));
+            if (d->sequenceData == nullptr) return false;
+            memcpy(d->sequenceData, config.p + 4, prefix);
+            memcpy(d->sequenceData + prefix, sample.p, static_cast<size_t>(sample.n));
+            sample = {d->sequenceData, prefix + sample.n};
+            header = dav1d_parse_sequence_header(&seq, sample.p, sample.n) == 0;
+        }
+        if (!header || seq.max_width > static_cast<int>(d->w) || seq.max_height > static_cast<int>(d->h)) return false;
     }
-    dav1d_flush(d->c);
+    if (!sequential) dav1d_flush(d->c);
     Dav1dData data = {};
     if (dav1d_data_wrap(&data, sample.p, sample.n, no_free, nullptr) != 0) return false;
     Dav1dPicture* p = &d->pics[slot];
@@ -1139,9 +1290,14 @@ bool av1_decode(Av1* d, Span sample, uint32_t slot, Pic* pic) {
         }
         if (res != DAV1D_ERR(EAGAIN) || data.sz == 0) break;
     }
-    if (data.sz > 0) dav1d_data_unref(&data);
-    if (!got) return false;
+    bool remaining = data.sz > 0;
+    if (remaining) dav1d_data_unref(&data);
+    if (!got || (sequential && remaining)) {
+        if (got) dav1d_picture_unref(p);
+        return false;
+    }
     d->held[slot] = true;
+    d->sequenceStarted = sequential;
     if (p->p.w != static_cast<int>(d->w) || p->p.h != static_cast<int>(d->h) || (p->p.bpc != 8 && p->p.bpc != 10 &&
                                                                                  p->p.bpc != 12)) {
         return false;
@@ -1451,6 +1607,7 @@ bool make_plan(File* f, Plan* plan, bool headerOnly) {
             }
             plan->color.outW = plan->crop.w;
             plan->color.outH = plan->crop.h;
+            item_colour(f, it, &plan->color);
             return true;
         }
         if (!layer_from_item(f, it, &plan->color)) return false;
@@ -1619,6 +1776,11 @@ bool decode_heif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
     // A cut-off file (a probe reads only the start) still names its size, never its pixels.
     if (f->cut && !headerOnly) return false;
     if (!make_plan(f, plan, headerOnly)) return false;
+    if (plan->color.icc.p != nullptr) {
+        color_from_icc(plan->color.icc.p, static_cast<size_t>(std::min<uint64_t>(plan->color.icc.n, SIZE_MAX)));
+    } else if (plan->color.nclx.known) {
+        color_from_cicp(plan->color.nclx.primaries, plan->color.nclx.transfer);
+    }
     if (headerOnly) {
         *outW = plan->color.outW;
         *outH = plan->color.outH;
@@ -1626,6 +1788,124 @@ bool decode_heif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
         return *outW != 0 && *outH != 0;
     }
     return decode_plan(f, plan, maxW, maxH, sink);
+}
+
+bool frames_heif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink) {
+    Holder holder = {new_file(), nullptr};
+    File* file = holder.f;
+    if (file == nullptr || !parse_file(data, size, file) || file->cut) return false;
+    const Track* track = color_track(file);
+    if (track == nullptr || (track->codec != kAv1 && track->codec != kHevc)) {
+        gOutcome.unsupported = true;
+        return false;
+    }
+    const Track* alpha = nullptr;
+    for (uint32_t i = 0; i < file->nTracks; i++) {
+        if (file->tracks[i].auxFor == track->id) {
+            if (alpha != nullptr) return false;
+            alpha = &file->tracks[i];
+        }
+    }
+    Layer colorLayer = {}, alphaLayer = {};
+    if (!layer_from_track(*track, &colorLayer) || track->samples == 0 || track->samples > kMaxFrames) return false;
+    if (alpha != nullptr && (alpha->codec != track->codec || alpha->samples != track->samples ||
+                            !layer_from_track(*alpha, &alphaLayer) || alpha->w != track->w || alpha->h != track->h)) {
+        return false;
+    }
+    uint64_t pixels = static_cast<uint64_t>(track->w) * track->h;
+    uint64_t codecBytes = track->codec == kHevc ? kHevcBytesPerPixel : kAv1BytesPerPixel;
+    uint64_t need = pixels * (codecBytes + 2) * (alpha == nullptr ? 1 : 2) +
+                    static_cast<uint64_t>(track->w) * 4 * 6 + kSlack;
+    if (!arena_room(need)) return false;
+    struct Resources {
+        Decoder color = {}, alpha = {};
+        FrameSample *colorSamples = nullptr, *alphaSamples = nullptr;
+        uint32_t* order = nullptr;
+        HevcSequence colorSequence, alphaSequence;
+        FramesOut frames = {};
+        Scaler scaler = {};
+        ~Resources() {
+            scaler_free(&scaler);
+            close_decoder(&color);
+            close_decoder(&alpha);
+            arena_free(colorSamples);
+            arena_free(alphaSamples);
+            arena_free(order);
+            arena_free(frames.row);
+        }
+    } held;
+    size_t bytes = sizeof(FrameSample) * track->samples;
+    held.colorSamples = static_cast<FrameSample*>(arena_alloc(bytes));
+    if (held.colorSamples == nullptr ||
+        !frame_samples(track->sequence, file->data.n, kMaxFrameMillis, held.colorSamples, track->samples)) return false;
+    if (alpha != nullptr) {
+        held.alphaSamples = static_cast<FrameSample*>(arena_alloc(bytes));
+        if (held.alphaSamples == nullptr ||
+            !frame_samples(alpha->sequence, file->data.n, kMaxFrameMillis, held.alphaSamples, track->samples)) return false;
+        for (uint32_t i = 0; i < track->samples; i++) {
+            if (held.alphaSamples[i].duration != held.colorSamples[i].duration) return false;
+        }
+    }
+    held.order = static_cast<uint32_t*>(arena_alloc(sizeof(uint32_t) * track->samples));
+    if (held.order == nullptr || !frame_order(held.colorSamples, track->samples, held.order, track->samples,
+                                            track->sequence.timescale, kMaxFrameMillis,
+                                            track->sequence.composition.bytes != nullptr)) return false;
+    if (alpha != nullptr) {
+        for (uint32_t i = 0; i < track->samples; i++) {
+            if (held.alphaSamples[i].presentation != held.colorSamples[i].presentation) return false;
+        }
+    }
+    if (!open_decoder(colorLayer, &held.color, false) ||
+        (alpha != nullptr && !open_decoder(alphaLayer, &held.alpha, true))) return false;
+    if (colorLayer.nclx.known) color_from_cicp(colorLayer.nclx.primaries, colorLayer.nclx.transfer);
+    uint32_t loops = 0;
+    if (!frame_loops(track->trackDuration, track->editSeen, track->repeating, track->segmentDuration, &loops) ||
+        !frames_begin(&held.frames, track->w, track->h, track->samples, loops, maxW, maxH, sink)) return false;
+    for (uint32_t frame = 0; frame < track->samples; frame++) {
+        uint32_t sampleIndex = held.order[frame];
+        const FrameSample& sample = held.colorSamples[sampleIndex];
+        Pic color = {}, mask = {};
+        if (track->codec == kHevc) {
+            uint32_t index = 0;
+            bool done = false;
+            if (!hevc_next(&held.color.hevc, colorLayer.hvcc, file->data, held.colorSamples, track->samples,
+                           &held.colorSequence, &color, &index, &done) || done || index != sampleIndex) return false;
+            if (alpha != nullptr &&
+                (!hevc_next(&held.alpha.hevc, alphaLayer.hvcc, file->data, held.alphaSamples, track->samples,
+                            &held.alphaSequence, &mask, &index, &done) || done || index != sampleIndex)) return false;
+        } else {
+            if (sampleIndex != frame ||
+                !av1_decode(&held.color.av1, {file->data.p + sample.offset, sample.size}, 0, &color, true,
+                            colorLayer.config)) return false;
+            if (alpha != nullptr) {
+                const FrameSample& a = held.alphaSamples[frame];
+                if (!av1_decode(&held.alpha.av1, {file->data.p + a.offset, a.size}, 0, &mask, true,
+                                alphaLayer.config)) return false;
+            }
+        }
+        Nclx nclx = colorLayer.nclx.known ? colorLayer.nclx : color.stream;
+        Coeffs coefficients = coeffs_for(nclx.known ? nclx.matrix : 2, nclx.known && nclx.full, color.mono);
+        bool alphaFull = alpha == nullptr || (alphaLayer.nclx.known ? alphaLayer.nclx.full
+                                             : !mask.stream.known || mask.stream.full);
+        if (!frames_start(&held.frames, sample.duration, &held.scaler, false)) return false;
+        for (uint32_t row = 0; row < track->h; row++) {
+            convert(color, coefficients, alpha == nullptr ? nullptr : &mask, alphaFull, 0, track->w, row,
+                    held.frames.row);
+            if (!scaler_push(&held.scaler, held.frames.row)) return false;
+        }
+        if (!frames_finish(&held.frames, &held.scaler)) return false;
+    }
+    if (track->codec == kHevc) {
+        uint32_t index = 0;
+        bool done = false;
+        Pic extra = {};
+        if (!hevc_next(&held.color.hevc, colorLayer.hvcc, file->data, held.colorSamples, track->samples,
+                       &held.colorSequence, &extra, &index, &done) || !done) return false;
+        if (alpha != nullptr &&
+            (!hevc_next(&held.alpha.hevc, alphaLayer.hvcc, file->data, held.alphaSamples, track->samples,
+                        &held.alphaSequence, &extra, &index, &done) || !done)) return false;
+    }
+    return frames_done(&held.frames);
 }
 
 void heif_metadata(const uint8_t* data, size_t size, Meta* m, bool* mirror) {

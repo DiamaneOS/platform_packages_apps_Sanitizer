@@ -100,6 +100,7 @@ bool decode_dng_sdk(const uint8_t* data, size_t size, uint32_t maxW, uint32_t ma
         if (headerOnly) {
             *outW = fullW;
             *outH = fullH;
+            gOutcome.hasAlpha = false;  // as Skia's SkRawCodec: developed raw pixels are opaque
             return true;
         }
         // Rendered close to the size asked for (the SDK scales by integer factors while demosaicing), then fitted.

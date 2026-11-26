@@ -57,8 +57,9 @@ else
   echo "$new" | sed 's/^/       /'
 fi
 [ -z "$gone" ] || { echo "note allowed but no longer present:"; echo "$gone" | sed 's/^/       /'; }
-hooks=$("$(tool llvm-nm)" -C --format=just-symbols "$P" | grep -E '(^|::)(hook_report|hook_scan|bench|serve_port)\(' | sort -u)
-for t in "--bench" "/dev/decoder-port" "bench seccomp log"; do
+hooks=$("$(tool llvm-nm)" -C --format=just-symbols "$P" | grep -E '(^|::)(hook_report|hook_scan|bench|serve_port|arena_worker_end)\(' | sort -u)
+for t in "--bench" "/dev/decoder-port" "bench seccomp log" "DiamaneOS test: no gain block" \
+    "DiamaneOS test: large on the small lane"; do
   LC_ALL=C grep -a -q -F -e "$t" "$P" && hooks="$hooks string:$t"
 done
 if [ "${TEST_PROGRAM:-0}" = 1 ]; then

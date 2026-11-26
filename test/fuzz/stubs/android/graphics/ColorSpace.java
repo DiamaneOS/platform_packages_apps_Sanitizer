@@ -23,4 +23,20 @@ public abstract class ColorSpace {
     public static ColorSpace get(Named name) {
         throw new UnsupportedOperationException("host stub");
     }
+
+    public static ColorSpace match(float[] xyz, Rgb.TransferParameters transfer) {
+        throw new UnsupportedOperationException("host stub");
+    }
+
+    public static final class Rgb extends ColorSpace {
+        public Rgb(String name, float[] xyz, TransferParameters transfer) {
+            throw new UnsupportedOperationException("host stub");
+        }
+
+        public static final class TransferParameters {
+            public TransferParameters(double a, double b, double c, double d, double e, double f, double g) {
+                throw new UnsupportedOperationException("host stub");
+            }
+        }
+    }
 }

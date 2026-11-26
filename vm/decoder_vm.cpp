@@ -129,6 +129,8 @@ constexpr uint32_t kHookLockdown = 4;
 constexpr uint32_t kHookFork = 5;
 constexpr uint32_t kHookScan = 6;
 constexpr uint32_t kHookBadPixels = 7;
+constexpr uint32_t kHookArenaInside = 8;  // writes the last byte of the worker's part of the arena
+constexpr uint32_t kHookArenaPast = 9;    // writes the first byte past it
 
 // Test runs only: workers log stray system calls instead of being killed for them (--log-seccomp).
 bool gSeccompLog = false;
@@ -288,6 +290,17 @@ bool gFlip = false;
 uint32_t gGainW = 0, gGainH = 0;
 bool gGainPass = false;
 
+#ifdef DECODER_TEST_HOOKS
+// Test builds: a thumbnail of a file that holds this text fails where its gain block starts, after the base pixels,
+// as a worker that dies late does.
+constexpr char kHookNoGainBlock[] = "DiamaneOS test: no gain block";
+bool gHookNoGainBlock = false;
+// Test builds: on the small lane, a thumbnail of a file that holds this text is decoded whatever its size, as a worker
+// that ignores the small lane's limit would, so the broker's own check of its reply is what stops it.
+constexpr char kHookLargeOnSmall[] = "DiamaneOS test: large on the small lane";
+bool gHookLargeOnSmall = false;
+#endif
+
 bool sink_header(Sink* s, uint32_t w, uint32_t h) {
     if (gGainPass) return true;  // the gain block, sent before the gain map, is its header
     uint8_t hdr[28] = {'D', 'S', 'R', '4'};
@@ -355,6 +368,8 @@ void scaler_add(Scaler* s, uint64_t weight) {
     size_t n = static_cast<size_t>(s->ow) * 4;
     for (size_t i = 0; i < n; i++) s->acc[i] += s->hrow[i] * weight;
 }
+
+static bool scaler_out(Scaler* s, const uint8_t* row, size_t bytes);  // defined below, with the band output
 
 bool scaler_emit(Scaler* s) {
     uint64_t d = static_cast<uint64_t>(s->iw) * s->ih;
@@ -512,7 +527,7 @@ bool scaler_done(const Scaler* s) {
 }
 
 uint32_t frame_millis(uint64_t ms) {
-    return ms < 20 ? 100 : static_cast<uint32_t>(std::min<uint64_t>(ms, kMaxFrameMillis));
+    return static_cast<uint32_t>(std::min<uint64_t>(ms, kMaxFrameMillis));
 }
 
 bool frames_begin(FramesOut* f, uint32_t cw, uint32_t ch, uint32_t count, uint32_t loops, uint32_t maxW,
@@ -545,24 +560,37 @@ bool frames_begin(FramesOut* f, uint32_t cw, uint32_t ch, uint32_t count, uint32
     return sink_put(sink, hdr, sizeof(hdr)) && sink_flush(sink);
 }
 
-bool frames_put(FramesOut* f, const uint8_t* canvas, size_t stride, uint32_t durationMs, bool premultiplied) {
+bool frames_start(FramesOut* f, uint32_t durationMs, Scaler* scaler, bool premultiplied) {
     if (f->sent >= f->count) return false;
     uint8_t d[4];
     put_le32(d, std::min(durationMs, kMaxFrameMillis));
     if (!sink_put(f->sink, d, sizeof(d))) return false;
+    if (!scaler_init(scaler, f->cw, f->ch, f->ow, f->oh, f->sink)) return false;
+    scaler->premultiplied = premultiplied;
+    return true;
+}
+
+bool frames_finish(FramesOut* f, Scaler* scaler) {
+    bool done = scaler_done(scaler);
+    scaler_free(scaler);
+    *scaler = {};
+    if (done) f->sent++;
+    return done;
+}
+
+bool frames_put(FramesOut* f, const uint8_t* canvas, size_t stride, uint32_t durationMs, bool premultiplied) {
     Scaler s = {};
-    if (!scaler_init(&s, f->cw, f->ch, f->ow, f->oh, f->sink)) return false;
-    s.premultiplied = premultiplied;
+    if (!frames_start(f, durationMs, &s, premultiplied)) {
+        scaler_free(&s);
+        return false;
+    }
     bool ok = true;
     for (uint32_t y = 0; y < f->ch && ok; y++) {
         // The scaler changes its rows (colour, premultiplication), and the canvas carries on to the next frame.
         memcpy(f->row, canvas + stride * y, static_cast<size_t>(f->cw) * 4);
         ok = scaler_push(&s, f->row);
     }
-    ok = ok && scaler_done(&s);
-    scaler_free(&s);
-    f->sent++;
-    return ok;
+    return frames_finish(f, &s) && ok;
 }
 
 bool frames_done(FramesOut* f) {
@@ -700,6 +728,11 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
     uint32_t w = png_get_image_width(png, info);
     uint32_t h = png_get_image_height(png, info);
     if (w == 0 || h == 0 || w > kMaxDimension || h > kMaxDimension) png_error(png, "size");
+    png_charp iccName = nullptr;
+    png_bytep icc = nullptr;
+    png_uint_32 iccLen = 0;
+    int iccType = 0;
+    if (png_get_iCCP(png, info, &iccName, &iccType, &icc, &iccLen) == PNG_INFO_iCCP) color_from_icc(icc, iccLen);
     if (headerOnly) {
         *outW = w;
         *outH = h;
@@ -715,11 +748,6 @@ bool decode_png_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool head
     if (!(color & PNG_COLOR_MASK_ALPHA) && !png_get_valid(png, info, PNG_INFO_tRNS)) {
         png_set_filler(png, 0xff, PNG_FILLER_AFTER);
     }
-    png_charp iccName = nullptr;
-    png_bytep icc = nullptr;
-    png_uint_32 iccLen = 0;
-    int iccType = 0;
-    if (png_get_iCCP(png, info, &iccName, &iccType, &icc, &iccLen) == PNG_INFO_iCCP) color_from_icc(icc, iccLen);
     int passes = png_set_interlace_handling(png);
     png_read_update_info(png, info);
     if (png_get_rowbytes(png, info) != static_cast<size_t>(w) * 4) png_error(png, "format");
@@ -833,6 +861,12 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
 // The gain block, then the gain map itself through the same JPEG path at its box, never colour-converted (it holds
 // ratios, not colours) and with no header of its own.
 bool emit_gain(const Gainmap& g, uint32_t boxW, uint32_t boxH, Sink* sink) {
+#ifdef DECODER_TEST_HOOKS
+    if (gHookNoGainBlock) {
+        sink_flush(sink);
+        return false;
+    }
+#endif
     uint8_t blk[kGainBlockBytes] = {'D', 'S', 'G', '1'};
     put_le32(blk + 4, gGainW);
     put_le32(blk + 8, gGainH);
@@ -919,6 +953,14 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
         jpeg_destroy_decompress(&cinfo);
         return false;
     }
+    if (!gGainPass && cinfo.jpeg_color_space != JCS_CMYK && cinfo.jpeg_color_space != JCS_YCCK) {
+        JOCTET* icc = nullptr;
+        unsigned int iccLen = 0;
+        if (jpeg_read_icc_profile(&cinfo, &icc, &iccLen)) {
+            color_from_icc(icc, iccLen);
+            free(icc);
+        }
+    }
     if (headerOnly) {
         *outW = cinfo.image_width;
         *outH = cinfo.image_height;
@@ -929,14 +971,6 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
         gOutcome.unsupported = true;
         jpeg_destroy_decompress(&cinfo);
         return false;
-    }
-    if (!gGainPass && cinfo.jpeg_color_space != JCS_CMYK && cinfo.jpeg_color_space != JCS_YCCK) {
-        JOCTET* icc = nullptr;
-        unsigned int iccLen = 0;
-        if (jpeg_read_icc_profile(&cinfo, &icc, &iccLen)) {
-            color_from_icc(icc, iccLen);
-            free(icc);
-        }
     }
     uint32_t ow, oh;
     fit_box(cinfo.image_width, cinfo.image_height, maxW, maxH, &ow, &oh);
@@ -1006,6 +1040,13 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
         double sx = static_cast<double>(ow) / cinfo.image_width, sy = static_cast<double>(oh) / cinfo.image_height;
         gainBoxW = std::max<uint32_t>(1, static_cast<uint32_t>(gain.w * sx + 0.5));
         gainBoxH = std::max<uint32_t>(1, static_cast<uint32_t>(gain.h * sy + 0.5));
+        // At most kMaxGainPixels: the box itself shrinks, so the gain pass fits the same size.
+        uint64_t boxPixels = static_cast<uint64_t>(gainBoxW) * gainBoxH;
+        if (boxPixels > kMaxGainPixels) {
+            double s = std::sqrt(static_cast<double>(kMaxGainPixels) / static_cast<double>(boxPixels));
+            gainBoxW = std::max<uint32_t>(1, static_cast<uint32_t>(gainBoxW * s));
+            gainBoxH = std::max<uint32_t>(1, static_cast<uint32_t>(gainBoxH * s));
+        }
         fit_box(gain.w, gain.h, gainBoxW, gainBoxH, &gGainW, &gGainH);
         if (gGainW > ow || gGainH > oh) gGainW = gGainH = 0;
     }
@@ -1441,6 +1482,11 @@ int lockdown(int out, int in = -1) {
         (void)!write(adj, "1000", 4);
         close(adj);
     }
+    size_t memory = worker_memory();
+    memory = gSmallLane ? std::min(memory, kSmallArena) : memory > kSmallReserve ? memory - kSmallReserve : 0;
+    if (memory == 0) worker_exit(kExitBusy);
+    // Only this worker's part of the arena stays mapped, before the address space is capped below.
+    if (!arena_unmap_beyond(memory)) worker_exit(kExitLockdown);
     uint64_t vmBytes = 0;
     int statm = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
     if (statm >= 0) {
@@ -1450,9 +1496,6 @@ int lockdown(int out, int in = -1) {
     }
     if (vmBytes == 0) worker_exit(kExitLockdown);
     if (!xml_salt_for_worker()) worker_exit(kExitLockdown);
-    size_t memory = worker_memory();
-    memory = gSmallLane ? std::min(memory, kSmallArena) : memory > kSmallReserve ? memory - kSmallReserve : 0;
-    if (memory == 0) worker_exit(kExitBusy);
     // Only the output pipe stays open, as fd 0, and a streamed input as fd 1.
     if (in == 0) {
         in = dup(in);  // out's place: move it away first
@@ -1521,6 +1564,10 @@ constexpr size_t kPrefixBytes = 1u << 20;
                               int in) {
     color_reset();  // nothing of the warm-up's colour set-up carries over
 #ifdef DECODER_TEST_HOOKS
+    gHookNoGainBlock = rq.op == kOpThumbnail && data != nullptr &&
+                       memmem(data, size, kHookNoGainBlock, sizeof(kHookNoGainBlock) - 1) != nullptr;
+    gHookLargeOnSmall = rq.op == kOpThumbnail && data != nullptr &&
+                        memmem(data, size, kHookLargeOnSmall, sizeof(kHookLargeOnSmall) - 1) != nullptr;
     if (rq.op == kOpHook && rq.arg0 == kHookScan) {
         if (out != 0 && dup2(out, 0) != 0) worker_exit(kExitLockdown);
         hook_scan(data, size);
@@ -1548,6 +1595,12 @@ constexpr size_t kPrefixBytes = 1u << 20;
             long r = syscall(__NR_clone, SIGCHLD, 0, 0, 0, 0);
             if (r == 0) worker_exit(0);
             hook_report(r < 0, r < 0 ? errno : 0, 0);
+        }
+        if (rq.arg0 == kHookArenaInside || rq.arg0 == kHookArenaPast) {
+            // A compromised worker writing at the end of the memory it was given, or just past it.
+            volatile uint8_t* p = arena_worker_end() - (rq.arg0 == kHookArenaInside ? 1 : 0);
+            *p = 1;
+            hook_report(1, 0, 0);
         }
         if (rq.arg0 == kHookBadPixels) {
             // A compromised worker sending colours above alpha: the broker must answer INVALID itself.
@@ -1595,11 +1648,12 @@ constexpr size_t kPrefixBytes = 1u << 20;
         uint32_t w = 0, h = 0;
         if (!decode_any(format, data, size, 0, 0, &sink, true, &w, &h)) worker_exit(failed());
         bool animated = format == kFormatPng ? png_is_animated(data, size) : gOutcome.animated;
-        uint8_t msg[20] = {'D', 'P', 'R', '1'};
+        uint8_t msg[24] = {'D', 'P', 'R', '2'};
         put_le32(msg + 4, gOutcome.jpegPreview ? kFormatJpeg : format);
         put_le32(msg + 8, w);
         put_le32(msg + 12, h);
         put_le32(msg + 16, animated && may_be_animated(format) ? 1 : 0);
+        put_le32(msg + 20, gColorSpace);
         worker_exit(write_all(0, msg, sizeof(msg)) ? kExitOk : kExitDecodeFailed);
     }
     Meta* m = static_cast<Meta*>(arena_alloc(sizeof(Meta)));
@@ -1609,7 +1663,8 @@ constexpr size_t kPrefixBytes = 1u << 20;
     m->dateTakenMillis = -1;
     if (rq.op == kOpFrames) {
         // An animation, frame by frame: GIF and WebP, as Android's pickers play them. Never turned or mirrored.
-        FramesFn fn = format == kFormatGif ? frames_gif : format == kFormatWebp ? frames_webp : nullptr;
+        FramesFn fn = format == kFormatGif ? frames_gif : format == kFormatWebp ? frames_webp
+                      : format == kFormatHeif || format == kFormatAvif ? frames_heif : nullptr;
         if (fn == nullptr) {
             gOutcome.unsupported = true;
             worker_exit(failed());
@@ -1641,6 +1696,9 @@ constexpr size_t kPrefixBytes = 1u << 20;
     if (gSmallLane) {
         uint32_t dw = 0, dh = 0;
         if (!decode(0, 0, true, &dw, &dh)) worker_exit(failed());
+#ifdef DECODER_TEST_HOOKS
+        if (gHookLargeOnSmall) dw = dh = 1;
+#endif
         if (static_cast<uint64_t>(dw) * dh > kSmallPixels) worker_exit(kExitBigLane);
     }
     // The box is for the image as shown. Turned by 90 or 270 degrees, the stored image fits it the other way round.
@@ -2129,7 +2187,7 @@ bool serve_frames(int c, const Request& rq, uint32_t format, Worker* w) {
     uint64_t frame = static_cast<uint64_t>(fw) * fh * 4;
     uint64_t total = 4 + static_cast<uint64_t>(count) * (4 + frame);
     if (memcmp(hdr, "DSF1", 4) != 0 || fw == 0 || fh == 0 || fw > rq.arg0 || fh > rq.arg1 || count == 0 ||
-        count > kMaxFrames || loops > 65535 || (cs != kColorSrgb && cs != kColorDisplayP3) ||
+        count > kMaxFrames || loops > 65535 || !color_space_ok(cs) ||
         total > kMaxFramesBytes) {
         end_worker(w, true);
         return send_failure(c, kInvalid);
@@ -2195,19 +2253,20 @@ bool reported_format_ok(uint32_t format, uint32_t reported) {
 // The worker's answer to the host. Returns false when the connection must end.
 bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* w) {
     if (rq.op == kOpProbe) {
-        uint8_t msg[20];
+        uint8_t msg[24];
         ssize_t n = worker_read(w, msg, sizeof(msg), w->deadline, kIdleMs);
         Ended e = end_worker(w, n != static_cast<ssize_t>(sizeof(msg)));
-        uint32_t fmt = le32(msg + 4), pw = le32(msg + 8), ph = le32(msg + 12), anim = le32(msg + 16);
         if (e != Ended::kClean || n != static_cast<ssize_t>(sizeof(msg))) {
             if (retry_busy(e, rq, format, w)) return serve_worker(c, rq, format, hook, w);
             return send_failure(c, e == Ended::kClean ? kInvalid : status_of(e));
         }
-        if (memcmp(msg, "DPR1", 4) != 0 || !reported_format_ok(format, fmt) || pw == 0 || ph == 0 ||
-            pw > kMaxDimension || ph > kMaxDimension || anim > 1 || (anim == 1 && !may_be_animated(format))) {
+        uint32_t fmt = le32(msg + 4), pw = le32(msg + 8), ph = le32(msg + 12), anim = le32(msg + 16);
+        const uint32_t cs = le32(msg + 20);
+        if (memcmp(msg, "DPR2", 4) != 0 || !reported_format_ok(format, fmt) || pw == 0 || ph == 0 ||
+            pw > kMaxDimension || ph > kMaxDimension || !color_space_ok(cs) || anim > 1 || (anim == 1 && !may_be_animated(format))) {
             return send_failure(c, kInvalid);
         }
-        return send_reply(c, kOk, fmt, pw, ph, anim, 0) && send_end(c, kOk);
+        return send_reply(c, kOk, fmt, pw, ph, anim, 0, cs) && send_end(c, kOk);
     }
 
     if (rq.op == kOpFrames) return serve_frames(c, rq, format, w);
@@ -2215,6 +2274,11 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
     // Thumbnail (and the test hooks, which answer as a 1x1 or 2x1 thumbnail): header, exact pixels, trailer.
     uint8_t hdr[28];
     ssize_t n = worker_read(w, hdr, sizeof(hdr), w->deadline, kIdleMs);
+    if (n != static_cast<ssize_t>(sizeof(hdr))) {
+        Ended e = end_worker(w, true);
+        if (retry_busy(e, rq, format, w)) return serve_worker(c, rq, format, hook, w);
+        return send_failure(c, status_of(e));
+    }
     uint32_t tw = le32(hdr + 4), th = le32(hdr + 8), turn = le32(hdr + 12), cs = le32(hdr + 16);
     uint32_t gw = le32(hdr + 20), gh = le32(hdr + 24);
     uint32_t rot = turn & ~kMirrored;
@@ -2224,14 +2288,13 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         // A region: at most the reply size its request allows, never turned, no gain map.
         box = tw <= region_out(rq.arg2, rq.arg4) && th <= region_out(rq.arg3, rq.arg4) && turn == 0 && gw == 0;
     }
-    if (n != static_cast<ssize_t>(sizeof(hdr))) {
-        Ended e = end_worker(w, true);
-        if (retry_busy(e, rq, format, w)) return serve_worker(c, rq, format, hook, w);
-        return send_failure(c, status_of(e));
-    }
-    if (memcmp(hdr, "DSR4", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > kMaxPixels || !box ||
-        (rot != 0 && rot != 180 && !turned) || (cs != kColorSrgb && cs != kColorDisplayP3) ||
-        (gw == 0) != (gh == 0) || gw > tw || gh > th || (hook && gw != 0)) {
+    // The small lane's worker decodes at most kSmallPixels (larger sources go on to the big lane): a larger reply from
+    // it is refused here, so the host never meets it.
+    uint64_t maxPixels = gSmallLane ? kSmallPixels : kMaxPixels;
+    if (memcmp(hdr, "DSR4", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > maxPixels || !box ||
+        (rot != 0 && rot != 180 && !turned) || !color_space_ok(cs) ||
+        (gw == 0) != (gh == 0) || gw > tw || gh > th || static_cast<uint64_t>(gw) * gh > kMaxGainPixels ||
+        (hook && gw != 0)) {
         end_worker(w, true);
         return send_failure(c, kInvalid);
     }

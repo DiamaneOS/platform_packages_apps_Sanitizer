@@ -335,7 +335,9 @@ public final class GuestLinkFuzz {
                     p.bytes(pixels(in, width * 4, false));
                     break;
                 case GuestLink.OP_FRAMES: {
-                    format = in.u8() < 240 ? (in.bit() ? GuestLink.FORMAT_GIF : GuestLink.FORMAT_WEBP) : format(in);
+                    format = in.u8() < 240 ? (in.bit()
+                            ? (in.bit() ? GuestLink.FORMAT_GIF : GuestLink.FORMAT_WEBP)
+                            : (in.bit() ? GuestLink.FORMAT_HEIF : GuestLink.FORMAT_AVIF)) : format(in);
                     width = side(in, Math.min(c.arg0, 512));
                     height = side(in, Math.min(c.arg1, 512));
                     int count = in.u8() < 240 ? 1 + in.u8() % 6 : in.i32();
@@ -432,12 +434,16 @@ public final class GuestLinkFuzz {
         return p[15] >= 1 && p[15] <= p[16] && p[16] <= 65536;
     }
 
-    /** The largest payload vm/proto.h allows for this op's checked header. */
-    static long maxPayload(Call c, byte[] h) {
+    /**
+     * The largest payload vm/proto.h allows for this op's checked header, on the small lane's link (small) or the big
+     * lane's. The small lane's replies are at most a megapixel, and it answers no frames: -1, nothing kept.
+     */
+    static long maxPayload(Call c, byte[] h, boolean small) {
         long w = le32(h, 12) & 0xffffffffL, hh = le32(h, 16) & 0xffffffffL;
+        if (small && (c.op == GuestLink.OP_FRAMES || w * hh > GuestLink.SMALL_MAX_PIXELS)) return -1;
         switch (c.op) {
             case GuestLink.OP_THUMBNAIL:
-                return 2 * w * hh * 4 + GuestLink.GAIN_BLOCK_BYTES;
+                return w * hh * 4 + GuestLink.GAIN_BLOCK_BYTES + 4 * Math.min(w * hh, GuestLink.MAX_GAIN_PIXELS);
             case GuestLink.OP_FRAMES:
                 return GuestLink.MAX_FRAMES_BYTES;
             case GuestLink.OP_REGION:
@@ -452,7 +458,7 @@ public final class GuestLinkFuzz {
      * What an answer that keeps the link took from the stream: exactly one reply, header, payload as its header says
      * (within the op's largest), and a trailer whose status vm/proto.h allows.
      */
-    static void checkConsumed(Call c, byte[] s, int from, int to, GuestLink.Answer a) {
+    static void checkConsumed(Call c, byte[] s, int from, int to, GuestLink.Answer a, boolean small) {
         check(to - from >= GuestLink.HEADER_BYTES + GuestLink.END_BYTES, "a reply shorter than header and trailer");
         byte[] h = java.util.Arrays.copyOfRange(s, from, from + GuestLink.HEADER_BYTES);
         check(le32(h, 0) == GuestLink.REPLY_MAGIC, "a reply without its magic kept the link");
@@ -461,7 +467,8 @@ public final class GuestLinkFuzz {
                 + " for a payload of " + payload);
         int status = le32(h, 4);
         if (status == GuestLink.OK) {
-            check(payload <= maxPayload(c, h), "a payload of " + payload + " above the op's largest kept the link");
+            check(payload <= maxPayload(c, h, small), "a payload of " + payload + " above the op's largest kept the link"
+                    + (small ? " (small lane)" : ""));
         }
         check(le32(s, to - 8) == GuestLink.END_MAGIC, "a trailer without its magic kept the link");
         int end = le32(s, to - 4);
@@ -469,18 +476,18 @@ public final class GuestLinkFuzz {
             check(end == status, "trailer " + end + " after status " + status);
         } else {
             check(end == GuestLink.OK || end == GuestLink.INVALID || end == GuestLink.INTERNAL || end == GuestLink.BUSY
-                    || end == GuestLink.BIG_LANE, "trailer status " + end + " kept the link");
+                    || end == GuestLink.BIG_LANE && small, "trailer status " + end + " kept the link");
             // The trailer's verdict, or "try later" when the service had no memory for the pixels and read past them.
             check(a.status == end || a.noBudget && a.status == GuestLink.INTERNAL,
                     "answered " + a.status + " for trailer " + end);
         }
     }
 
-    static void checkAnswer(Call c, GuestLink.Answer a, Budget budget) {
+    static void checkAnswer(Call c, GuestLink.Answer a, Budget budget, boolean small) {
         check(a != null, "no answer");
         int st = a.status;
         check(st == GuestLink.OK || st == GuestLink.UNSUPPORTED || st == GuestLink.INVALID || st == GuestLink.INTERNAL
-                || st == GuestLink.BUSY || st == GuestLink.BIG_LANE, "status " + st);
+                || st == GuestLink.BUSY || st == GuestLink.BIG_LANE && small, "status " + st);
         check(a.reserved == 0 || (budget != null && a.pixels != null), "budget held without pixels");
         if (st != GuestLink.OK) {
             check(a.pixels == null && a.gainPixels == null && a.durations == null, "values on " + st);
@@ -503,7 +510,9 @@ public final class GuestLinkFuzz {
                 check(a.colorSpace == GuestLink.COLOR_SRGB, "probe colour space");
                 break;
             case GuestLink.OP_FRAMES: {
-                check(a.format == GuestLink.FORMAT_GIF || a.format == GuestLink.FORMAT_WEBP, "frames format");
+                check(!small, "frames from the small lane");
+                check(a.format == GuestLink.FORMAT_GIF || a.format == GuestLink.FORMAT_WEBP
+                        || a.format == GuestLink.FORMAT_HEIF || a.format == GuestLink.FORMAT_AVIF, "frames format");
                 check(a.width >= 1 && a.height >= 1 && a.width <= c.arg0 && a.height <= c.arg1, "frames size");
                 int n = a.extra;
                 check(n >= 1 && n <= 1024, "frame count " + n);
@@ -518,6 +527,7 @@ public final class GuestLinkFuzz {
             default: {
                 // Thumbnail, region, hook.
                 check(px <= GuestLink.MAX_PIXELS && a.width >= 1 && a.height >= 1, "pixels " + px);
+                check(!small || px <= GuestLink.SMALL_MAX_PIXELS, "small lane pixels " + px);
                 check(a.pixels != null && a.pixels.length == px * 4 && premultiplied(a.pixels), "pixel bytes");
                 check(a.extra == 0 || a.extra == 90 || a.extra == 180 || a.extra == 270, "rotation " + a.extra);
                 long gain = 0;
@@ -526,8 +536,8 @@ public final class GuestLinkFuzz {
                     boolean turned = a.extra == 90 || a.extra == 270;
                     check(a.width <= (turned ? c.arg1 : c.arg0) && a.height <= (turned ? c.arg0 : c.arg1), "box");
                     if (a.gainPixels != null) {
-                        check(a.gainWidth >= 1 && a.gainHeight >= 1 && a.gainWidth <= a.width && a.gainHeight <= a.height,
-                                "gain map size");
+                        check(a.gainWidth >= 1 && a.gainHeight >= 1 && a.gainWidth <= a.width && a.gainHeight <= a.height
+                                && (long) a.gainWidth * a.gainHeight <= GuestLink.MAX_GAIN_PIXELS, "gain map size");
                         check(a.gainPixels.length == (long) a.gainWidth * a.gainHeight * 4, "gain map bytes");
                         for (int i = 3; i < a.gainPixels.length; i += 4) check(a.gainPixels[i] == (byte) 255, "gain alpha");
                         check(gainParams(a.gainParams), "gain parameters");
@@ -608,6 +618,7 @@ public final class GuestLinkFuzz {
         // Policy 6: no budget, and the call's deadline passes at a byte of the stream.
         int timeoutAt = policy == 6 ? in.u16() : Integer.MAX_VALUE;
         int calls = 1 + ((mode >> 6) % 3);
+        boolean small = mode >> 6 == 3; // the small lane's link (one call), the only one that may answer BIG_LANE
         Call[] plan = new Call[calls];
         for (int i = 0; i < calls; i++) plan[i] = plan(in);
         byte[] stream;
@@ -620,7 +631,7 @@ public final class GuestLinkFuzz {
         }
         Mem ch = new Mem(stream, drip);
         ch.timeoutAt = timeoutAt;
-        GuestLink link = new GuestLink(ch);
+        GuestLink link = new GuestLink(ch, small);
         if (policy == 5) {
             link.setBudget(budget, "fuzz", () -> replied[0]++);
         } else if (budget != null) {
@@ -656,8 +667,8 @@ public final class GuestLinkFuzz {
             answered++;
             check(!link.isBroken(), "an answer from a link it broke");
             checkRequest(c, java.util.Arrays.copyOfRange(ch.requests.toByteArray(), wrote, ch.requests.size()));
-            checkAnswer(c, a, budget);
-            checkConsumed(c, stream, from, ch.at, a);
+            checkAnswer(c, a, budget, small);
+            checkConsumed(c, stream, from, ch.at, a, small);
             if (budget != null) {
                 check(budget.held == a.reserved, "budget held " + budget.held + " for an answer of " + a.reserved);
                 if (a.reserved > 0) budget.release("fuzz", a.reserved);

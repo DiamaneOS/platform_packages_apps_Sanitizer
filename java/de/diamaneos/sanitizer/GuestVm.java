@@ -124,7 +124,7 @@ final class GuestVm implements Decoder.Vm {
         while (SystemClock.uptimeMillis() < deadline) {
             try {
                 ParcelFileDescriptor pfd = mVm.connectVsock(small ? GuestLink.SMALL_PORT : GuestLink.PORT);
-                GuestLink link = new GuestLink(FdChannel.nonBlocking(pfd));
+                GuestLink link = new GuestLink(FdChannel.nonBlocking(pfd), small);
                 link.ping(Math.min(deadline, SystemClock.uptimeMillis() + 2000));
                 mLinks[lane] = link;
                 return link;

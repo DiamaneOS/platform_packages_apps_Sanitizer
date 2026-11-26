@@ -89,9 +89,12 @@ constexpr uint32_t kMaxPixels = 8u << 20;
 // most kMaxFrames, and the payload is the loop count (4 bytes, 0: forever), then per frame its duration in
 // milliseconds (4 bytes, at most kMaxFrameMillis) and its premultiplied RGBA pixels, each frame composed onto the whole
 // canvas as it is shown. The payload is at most kMaxFramesBytes: the worker scales the frames down until they fit.
-constexpr uint32_t kMaxFrames = 1024;
-constexpr uint32_t kMaxFrameMillis = 65535;
+constexpr uint32_t kMaxFrameMillis = 0xffffff;
 constexpr uint32_t kMaxFramesBytes = 32u << 20;
+// Software frame objects have a separate bounded client allowance.
+constexpr uint32_t kFrameObjectBytes = 4096;
+constexpr uint32_t kMaxFrameObjectBytes = 32u << 20;
+constexpr uint32_t kMaxFrames = kMaxFrameObjectBytes / kFrameObjectBytes;
 
 struct Request {
     uint32_t magic;
@@ -149,9 +152,12 @@ enum ColorSpace : uint32_t {
 // Ultra HDR: a thumbnail of a JPEG with a gain map carries it after the base pixels: the gain block ("DSG1", width,
 // height, kGainParams floats as Android's Gainmap takes them: ratio min and max, gamma, epsilon SDR and HDR, three
 // channels each, then the display ratios for SDR and HDR), then width * height * 4 bytes of RGBA, alpha always 255.
-// The gain map is at most the base image's size. Reply.payloadLen covers both.
+// The gain map is at most the base image's size and at most kMaxGainPixels. Reply.payloadLen covers both.
 constexpr int kGainParams = 17;
 constexpr uint32_t kGainBlockBytes = 12 + kGainParams * 4;
+// The worker scales a larger gain map down to this. Base and gain map then fit one caller's share of the service's
+// memory on Android (Decoder.MAX_LANE_BYTES): at most kMaxPixels * 4 + kGainBlockBytes + kMaxGainPixels * 4 bytes.
+constexpr uint32_t kMaxGainPixels = 2u << 20;
 
 struct End {
     uint32_t magic;

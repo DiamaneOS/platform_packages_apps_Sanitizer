@@ -34,13 +34,16 @@ namespace decoder {
 //
 // The arena is mapped as large as the VM's memory (decoder_vm.cpp, arena_bytes_for), and each worker may grow into it
 // only as far as the memory the VM has free when that worker starts, less a margin (worker_memory): so a worker is
-// refused memory cleanly instead of being killed by the kernel. A worker starts with kArenaDefault (or less, when less
+// refused memory cleanly instead of being killed by the kernel. The rest is unmapped in the worker before its
+// lockdown, so not even a compromised worker reaches more. A worker starts with kArenaDefault (or less, when less
 // is free) and a decoder that knows from the declared size that it needs more (a large single HEVC image, a large
 // progressive JPEG) asks for it with arena_allow.
 
 constexpr size_t kArenaDefault = 64u << 20;
 
 void arena_setup(uint8_t* base, size_t size);
+// In a worker before its lockdown: unmaps the arena past memory bytes (at a page). False when that fails.
+bool arena_unmap_beyond(size_t memory);
 // Lets this worker use up to n bytes of the arena in all (never more than its memory). True when that much is allowed.
 bool arena_allow(size_t n);
 // True when another n bytes fit, asking for them when they do not fit the current allowance.
@@ -62,6 +65,9 @@ void* arena_memalign(size_t align, size_t n);
 void arena_free(void* p);
 size_t arena_left();  // bytes not in use (a request may still fail on fragmentation)
 size_t arena_peak();  // the most the arena was ever filled to (pages touched)
+#ifdef DECODER_TEST_HOOKS
+uint8_t* arena_worker_end();  // test builds: the end of this worker's part of the arena, at a page
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------
 // Output: a stripe buffer flushed to the pipe. fd -1 discards (the warm-up and the measurements).
@@ -185,16 +191,26 @@ struct FramesOut {
     uint8_t* row;
     Sink* sink;
 };
+struct FramesGuard {
+    FramesOut out = {};
+    FramesGuard() = default;
+    FramesGuard(const FramesGuard&) = delete;
+    FramesGuard& operator=(const FramesGuard&) = delete;
+    ~FramesGuard() { arena_free(out.row); }
+};
 bool frames_begin(FramesOut* f, uint32_t cw, uint32_t ch, uint32_t count, uint32_t loops, uint32_t maxW,
                   uint32_t maxH, Sink* sink);
 bool frames_put(FramesOut* f, const uint8_t* canvas, size_t stride, uint32_t durationMs, bool premultiplied);
+bool frames_start(FramesOut* f, uint32_t durationMs, Scaler* scaler, bool premultiplied);
+bool frames_finish(FramesOut* f, Scaler* scaler);
 bool frames_done(FramesOut* f);  // every frame sent, the output flushed, the row freed
-// A frame's duration as Android's players show it: a delay under 20 ms (often 0) plays as 100 ms.
+// The encoded delay, bounded for the wire. Each public player applies its own short-delay policy.
 uint32_t frame_millis(uint64_t ms);
 
 using FramesFn = bool (*)(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink);
 bool frames_gif(const uint8_t*, size_t, uint32_t, uint32_t, Sink*);   // fmt_wuffs.cpp
 bool frames_webp(const uint8_t*, size_t, uint32_t, uint32_t, Sink*);  // fmt_webp.cpp
+bool frames_heif(const uint8_t*, size_t, uint32_t, uint32_t, Sink*);
 
 // Fits the image into the box, sends the header and sets up the scaler: the common start of every decoder's pixels.
 bool start_output(Scaler* s, uint32_t iw, uint32_t ih, uint32_t maxW, uint32_t maxH, Sink* sink);

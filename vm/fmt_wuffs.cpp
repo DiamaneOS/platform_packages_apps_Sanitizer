@@ -175,7 +175,6 @@ bool decode_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
 // header without decoding, for the frame count and the loop count. A later frame that is cut off or damaged shows
 // what was decoded of it, and the frames after it stay on that picture, as Android plays a GIF that was cut short. A
 // damaged first frame fails the animation.
-constexpr uint64_t kAnimMaxCanvas = 8u << 20;
 
 bool frames_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink) {
     uint32_t count = 0, loops = 0;
@@ -186,7 +185,10 @@ bool frames_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
         wuffs_base__image_config ic = {};
         if (!ok(wuffs_gif__decoder__decode_image_config(scan.p, &ic, &src))) return false;
         wuffs_base__frame_config fc = {};
-        while (count < kMaxFrames && ok(wuffs_gif__decoder__decode_frame_config(scan.p, &fc, &src))) count++;
+        while (ok(wuffs_gif__decoder__decode_frame_config(scan.p, &fc, &src))) {
+            if (count == kMaxFrames) return false;
+            count++;
+        }
         loops = wuffs_gif__decoder__num_animation_loops(scan.p);
     }
     if (count == 0) return false;
@@ -197,7 +199,6 @@ bool frames_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
     if (!ok(wuffs_gif__decoder__decode_image_config(dec.p, &ic, &src))) return false;
     uint32_t w = wuffs_base__pixel_config__width(&ic.pixcfg), h = wuffs_base__pixel_config__height(&ic.pixcfg);
     if (w == 0 || h == 0 || w > kMaxDimension || h > kMaxDimension) return false;
-    if (static_cast<uint64_t>(w) * h > kAnimMaxCanvas) return false;
     wuffs_base__pixel_config__set(&ic.pixcfg, WUFFS_BASE__PIXEL_FORMAT__RGBA_NONPREMUL,
                                   WUFFS_BASE__PIXEL_SUBSAMPLING__NONE, w, h);
     size_t stride = static_cast<size_t>(w) * 4, bytes = stride * h;
@@ -212,9 +213,9 @@ bool frames_gif(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
     if (wb.max_incl > (16u << 20)) return false;
     Freer<uint8_t> work = {static_cast<uint8_t*>(arena_alloc(std::max<size_t>(wb.max_incl, 1)))};
     if (work.p == nullptr) return false;
-    FramesOut out = {};
+    FramesGuard storage;
+    FramesOut& out = storage.out;
     if (!frames_begin(&out, w, h, count, loops, maxW, maxH, sink)) {
-        arena_free(out.row);
         return false;
     }
     bool broken = false;
@@ -275,6 +276,9 @@ bool decode_bmp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, 
     if (headerOnly) {
         *outW = w;
         *outH = h;
+        // The encoded alpha as the BMP header gives it: an opaque format has no alpha channel.
+        gOutcome.hasAlpha = wuffs_base__pixel_format__transparency(&ic.pixcfg.private_impl.pixfmt) !=
+                            WUFFS_BASE__PIXEL_ALPHA_TRANSPARENCY__OPAQUE;
         return true;
     }
     wuffs_base__pixel_config__set(&ic.pixcfg, WUFFS_BASE__PIXEL_FORMAT__RGBA_NONPREMUL,
@@ -310,6 +314,7 @@ bool decode_wbmp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
     if (headerOnly) {
         *outW = w;
         *outH = h;
+        gOutcome.hasAlpha = false;  // one bit a pixel, black or white
         return true;
     }
     wuffs_base__pixel_config__set(&ic.pixcfg, WUFFS_BASE__PIXEL_FORMAT__Y, WUFFS_BASE__PIXEL_SUBSAMPLING__NONE, w, h);

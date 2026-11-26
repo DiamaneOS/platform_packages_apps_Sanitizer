@@ -37,6 +37,9 @@ final class GuestLink implements Closeable {
     // most a megapixel, decided in the VM. Anything else it answers BIG_LANE.
     static final int SMALL_PORT = 5686;
     static final int SMALL_INPUT_BYTES = 1 << 20;
+    // And whose worker decodes at most a megapixel (vm/proto.h kSmallPixels): a larger reply from it breaks the link,
+    // before any budget check, so the small lane's reply and its retained input always fit a lane.
+    static final int SMALL_MAX_PIXELS = 1 << 20;
 
     static final int REQUEST_MAGIC = 0x31305144; // "DQ01"
     static final int REPLY_MAGIC = 0x31305344; // "DS01"
@@ -44,13 +47,15 @@ final class GuestLink implements Closeable {
 
     static final int OP_PING = 1;
     static final int OP_FRAMES = 6; // an animation: every frame, its duration and the loop count (vm/proto.h)
-    static final int MAX_FRAMES = 1024;
-    static final int MAX_FRAME_MILLIS = 65535;
+    static final int MAX_FRAMES = (32 << 20) / 4096;
+    static final int MAX_FRAME_MILLIS = 0xffffff;
     static final int MAX_FRAMES_BYTES = 32 << 20;
     // Ultra HDR (vm/proto.h kGainBlockBytes): "DSG1", width, height, then GAIN_PARAMS little-endian floats.
     static final int GAIN_PARAMS = 17;
     static final int GAIN_BLOCK_BYTES = 12 + GAIN_PARAMS * 4;
     static final int GAIN_MAGIC = 0x31475344; // "DSG1"
+    // A gain map is at most this large (vm/proto.h kMaxGainPixels): the largest reply fits Decoder.MAX_LANE_BYTES.
+    static final int MAX_GAIN_PIXELS = 2 << 20;
     static final int OP_PROBE = 2;
     static final int OP_THUMBNAIL = 3;
     static final int OP_HOOK = 5;
@@ -218,6 +223,7 @@ final class GuestLink implements Closeable {
     }
 
     private final Channel mChannel;
+    private final boolean mSmall; // the small lane's link, the only one that may answer BIG_LANE
     private boolean mBroken;
     private boolean mReplied; // the last call read at least one byte of a reply
     private boolean mTimedOut; // the last call failed because its deadline passed, not because of what it read
@@ -240,8 +246,9 @@ final class GuestLink implements Closeable {
         mOnReply = onReply;
     }
 
-    GuestLink(Channel channel) {
+    GuestLink(Channel channel, boolean small) {
         mChannel = channel;
+        mSmall = small;
     }
 
     boolean isBroken() {
@@ -390,7 +397,7 @@ final class GuestLink implements Closeable {
             }
             if (a.status != OK) {
                 check(a.status == UNSUPPORTED || a.status == INVALID || a.status == INTERNAL || a.status == BUSY
-                        || a.status == BIG_LANE, "status");
+                        || a.status == BIG_LANE && mSmall, "status");
                 check(a.format == 0 && a.width == 0 && a.height == 0 && a.extra == 0 && payload == 0,
                         "failure with values");
                 readEnd(a.status, deadline);
@@ -433,12 +440,14 @@ final class GuestLink implements Closeable {
                         check(a.width >= 1 && a.width <= 2 && a.height == 1, "hook size");
                     }
                     check((long) a.width * a.height <= MAX_PIXELS, "pixels");
+                    check(!mSmall || (long) a.width * a.height <= SMALL_MAX_PIXELS, "small lane pixels");
                     int baseBytes = a.width * a.height * 4;
                     // The base pixels, or (Ultra HDR, thumbnails only) the base pixels, the gain block and the gain
-                    // map, whose length the block gives and is checked below.
-                    // A gain map is at most the base image's size, so the payload at most twice the base and the block.
+                    // map, whose length the block gives and is checked below. A gain map is at most the base image's
+                    // size and MAX_GAIN_PIXELS.
+                    long gainMax = 4L * Math.min((long) a.width * a.height, MAX_GAIN_PIXELS);
                     check(payload == baseBytes || (op == OP_THUMBNAIL && payload > baseBytes + GAIN_BLOCK_BYTES
-                            && payload <= 2L * baseBytes + GAIN_BLOCK_BYTES), "pixel length");
+                            && payload <= baseBytes + GAIN_BLOCK_BYTES + gainMax), "pixel length");
                     if (mBudget != null && !mBudget.reserve(mLane, payload)) {
                         // No memory for these pixels now: read past them, keep the link, answer "try later".
                         drain(payload, deadline);
@@ -453,17 +462,17 @@ final class GuestLink implements Closeable {
                     held = mBudget != null ? payload : 0;
                     byte[] pixels = readExact(baseBytes, deadline).array();
                     if (payload != baseBytes) {
-                        ByteBuffer g = readExact(GAIN_BLOCK_BYTES, deadline);
-                        check(g.getInt() == GAIN_MAGIC, "gain block");
-                        a.gainWidth = g.getInt();
-                        a.gainHeight = g.getInt();
-                        check(a.gainWidth >= 1 && a.gainHeight >= 1 && a.gainWidth <= a.width
-                                && a.gainHeight <= a.height, "gain map size");
-                        check((long) payload == (long) baseBytes + GAIN_BLOCK_BYTES
-                                + (long) a.gainWidth * a.gainHeight * 4, "gain map length");
-                        a.gainParams = new float[GAIN_PARAMS];
-                        for (int i = 0; i < GAIN_PARAMS; i++) a.gainParams[i] = g.getFloat();
-                        check(gainParamsOk(a.gainParams), "gain map parameters");
+                        String bad = readGainBlock(a, payload - baseBytes, deadline);
+                        if (bad != null) {
+                            // A worker that failed before or during its gain block: the VM kept the promised length
+                            // with zeros. The rest is read past unseen, and only a failure trailer may follow.
+                            drain(payload - baseBytes - GAIN_BLOCK_BYTES, deadline);
+                            int lateEnd = readPixelsEnd(deadline);
+                            check(lateEnd != OK, bad);
+                            Answer late = new Answer();
+                            late.status = lateEnd;
+                            return late;
+                        }
                         a.gainPixels = readExact(a.gainWidth * a.gainHeight * 4, deadline).array();
                     }
                     // A worker that failed after its header: the VM kept the length with zeros and its trailer says
@@ -486,7 +495,9 @@ final class GuestLink implements Closeable {
                     held = 0;
                     return a;
                 case OP_FRAMES: {
-                    check(a.format == FORMAT_GIF || a.format == FORMAT_WEBP, "frames format");
+                    check(!mSmall, "frames from the small lane"); // the small lane sends every animation on
+                    check(a.format == FORMAT_GIF || a.format == FORMAT_WEBP || a.format == FORMAT_AVIF
+                            || a.format == FORMAT_HEIF, "frames format");
                     checkSize(a.width, a.height, arg0, arg1);
                     int count = a.extra;
                     long frame = (long) a.width * a.height * 4;
@@ -547,6 +558,25 @@ final class GuestLink implements Closeable {
         }
     }
 
+    /**
+     * The gain block into a, checked against the base and the gain part's length (block and map). Null when it holds,
+     * else what it broke.
+     */
+    private String readGainBlock(Answer a, int gainPart, long deadline) throws IOException {
+        ByteBuffer g = readExact(GAIN_BLOCK_BYTES, deadline);
+        if (g.getInt() != GAIN_MAGIC) return "gain block";
+        int w = g.getInt(), h = g.getInt();
+        if (w < 1 || h < 1 || w > a.width || h > a.height || (long) w * h > MAX_GAIN_PIXELS) return "gain map size";
+        if (gainPart != GAIN_BLOCK_BYTES + w * h * 4) return "gain map length";
+        float[] params = new float[GAIN_PARAMS];
+        for (int i = 0; i < GAIN_PARAMS; i++) params[i] = g.getFloat();
+        if (!gainParamsOk(params)) return "gain map parameters";
+        a.gainWidth = w;
+        a.gainHeight = h;
+        a.gainParams = params;
+        return null;
+    }
+
     private void drain(int n, long deadline) throws IOException {
         byte[] b = new byte[(int) Math.min(n, 64 * 1024)];
         while (n > 0) {
@@ -558,13 +588,13 @@ final class GuestLink implements Closeable {
 
     /**
      * The trailer after pixels, read or skipped: OK, or the verdict of a worker that failed after its header (INVALID,
-     * INTERNAL, BUSY, BIG_LANE). Anything else breaks the link, also when the pixels were skipped.
+     * INTERNAL, BUSY, BIG_LANE from the small lane). Anything else breaks the link, also when the pixels were skipped.
      */
     private int readPixelsEnd(long deadline) throws IOException {
         ByteBuffer e = readExact(END_BYTES, deadline);
         check(e.getInt() == END_MAGIC, "end");
         int status = e.getInt();
-        check(status == OK || status == INVALID || status == INTERNAL || status == BUSY || status == BIG_LANE,
+        check(status == OK || status == INVALID || status == INTERNAL || status == BUSY || status == BIG_LANE && mSmall,
                 "end status " + status);
         return status;
     }

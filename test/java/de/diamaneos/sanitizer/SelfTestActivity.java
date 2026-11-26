@@ -169,7 +169,7 @@ public class SelfTestActivity extends Activity {
             }
         });
         server.start();
-        GuestLink link = new GuestLink(new FdChannel(ParcelFileDescriptor.dup(ours)));
+        GuestLink link = new GuestLink(new FdChannel(ParcelFileDescriptor.dup(ours)), false);
         Os.close(ours);
         long deadline = SystemClock.uptimeMillis() + deadlineMillis;
         byte[] file = {(byte) 0xff, (byte) 0xd8, (byte) 0xff, 0};
@@ -727,6 +727,16 @@ public class SelfTestActivity extends Activity {
                         && r.answer.pixels != null ? " report " + (r.answer.pixels[0] & 0xff) : "") + ", " + ms
                         + " ms");
             }
+        }
+        // 8: a write at the last byte of the worker's part of the arena, 9: just past it, which must kill it.
+        Decoder.Request inside = call(d, GuestLink.OP_HOOK, 8, 0, null, 40000);
+        Decoder.Request past = call(d, GuestLink.OP_HOOK, 9, 0, null, 40000);
+        if (inside.status == GuestLink.OK && inside.answer.pixels[0] == 1 && past.status == Decoder.UNAVAILABLE
+                && past.died) {
+            pass("worker reaches only its part of the arena", "");
+        } else {
+            fail("worker reaches only its part of the arena", "inside " + inside.status + ", past " + past.status
+                    + (past.answer != null ? " written" : ""));
         }
     }
 

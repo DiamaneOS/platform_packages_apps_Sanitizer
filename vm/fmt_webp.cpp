@@ -40,7 +40,6 @@ namespace {
 // WebP's own limit is 16383 per side. These bound the work per file: a canvas or a still image, and an animation's
 // first frame, which is decoded at full size.
 constexpr uint64_t kWebpMaxPixels = 64u << 20;
-constexpr uint64_t kWebpFrameMaxPixels = 12u << 20;
 constexpr size_t kSlack = 2u << 20;  // the decoders' own state, the scaler and the stripe buffer
 
 // What libwebp itself holds for a still image of w x h: a lossless image keeps every pixel as 32 bits while it
@@ -197,7 +196,7 @@ bool decode_first_frame(const uint8_t* data, size_t size, uint32_t maxW, uint32_
         return false;
     }
     uint64_t frame = static_cast<uint64_t>(fw) * fh * 4;
-    if (static_cast<uint64_t>(fw) * fh > kWebpFrameMaxPixels ||
+    if (static_cast<uint64_t>(fw) * fh > kWebpMaxPixels ||
         !fits(frame + static_cast<uint64_t>(cw) * 4 + decoder_bytes(fw, fh, f.format, f.has_alpha != 0))) {
         return false;
     }
@@ -254,6 +253,8 @@ bool decode_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
         *outW = static_cast<uint32_t>(f.width);
         *outH = static_cast<uint32_t>(f.height);
         gOutcome.animated = f.has_animation != 0;
+        // As Skia's SkWebpCodec: an alpha flag or an animation makes the encoded image non-opaque.
+        gOutcome.hasAlpha = f.has_alpha != 0 || f.has_animation != 0;
         return true;
     }
     webp_colour(data, size);
@@ -270,13 +271,14 @@ bool frames_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
     if (!WebPAnimDecoderOptionsInit(&opt)) return false;
     opt.color_mode = MODE_rgbA;
     opt.use_threads = 0;
-    // The canvas size is checked before the decoder allocates it (two canvases of 4 bytes a pixel).
+    // Admit both canvases and the largest possible frame decoder before libwebp allocates them.
     WebPDemuxer* dmx = WebPDemux(&wd);
     if (dmx == nullptr) return false;
     uint64_t cw = WebPDemuxGetI(dmx, WEBP_FF_CANVAS_WIDTH), ch = WebPDemuxGetI(dmx, WEBP_FF_CANVAS_HEIGHT);
     WebPDemuxDelete(dmx);
-    if (cw == 0 || ch == 0 || cw > kMaxDimension || ch > kMaxDimension || cw * ch > kWebpFrameMaxPixels ||
-        !fits(cw * ch * 8)) {
+    if (cw == 0 || ch == 0 || cw > kMaxDimension || ch > kMaxDimension || cw * ch > kWebpMaxPixels ||
+        !fits(cw * ch * 8 + decoder_bytes(static_cast<uint32_t>(cw),
+                                               static_cast<uint32_t>(ch), 2, true))) {
         return false;
     }
     struct Closer {
@@ -289,11 +291,12 @@ bool frames_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
         info.frame_count == 0) {
         return false;
     }
-    uint32_t count = std::min<uint32_t>(info.frame_count, kMaxFrames);
-    FramesOut out = {};
+    if (info.frame_count > kMaxFrames) return false;
+    uint32_t count = info.frame_count;
+    FramesGuard storage;
+    FramesOut& out = storage.out;
     if (!frames_begin(&out, static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), count, info.loop_count, maxW,
                       maxH, sink)) {
-        arena_free(out.row);
         return false;
     }
     // A damaged later frame: the frames from there stay on the last good picture (a damaged first one fails).

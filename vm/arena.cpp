@@ -24,6 +24,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -52,6 +53,7 @@ struct Links {
 
 uint8_t* gBase = nullptr;
 size_t gLimit = 0;   // the mapping: a worker can never go beyond it
+size_t gMapped = 0;  // what is still mapped of it (a worker unmaps what it may not use)
 size_t gMemory = 0;  // what this worker may grow to: the memory the VM had free when it started, at most gLimit
 size_t gCap = 0;     // what this worker may use now (arena_allow raises it, up to gMemory)
 bool gShort = false; // a request fit the arena but not the memory free when this worker started
@@ -221,6 +223,7 @@ Block* owned(void* p) {
 void arena_setup(uint8_t* base, size_t size) {
     gBase = base;
     gLimit = size & ~static_cast<size_t>(15);
+    gMapped = size;
     gMemory = gLimit;
     gCap = std::min(kArenaDefault, gLimit);
 }
@@ -230,6 +233,15 @@ bool arena_allow(size_t n) {
     if (n > gCap) gCap = std::min(n, gMemory);
     if (n > gCap && n <= gLimit) gShort = true;
     return n <= gCap;
+}
+
+bool arena_unmap_beyond(size_t memory) {
+    size_t page = static_cast<size_t>(getpagesize());
+    size_t keep = (std::min(memory, gLimit) + page - 1) & ~(page - 1);
+    if (keep >= gMapped) return true;
+    if (munmap(gBase + keep, gMapped - keep) != 0) return false;
+    gMapped = keep;
+    return true;
 }
 
 bool arena_short() {
@@ -277,6 +289,13 @@ size_t arena_left() {
 size_t arena_peak() {
     return gPeak;
 }
+
+#ifdef DECODER_TEST_HOOKS
+uint8_t* arena_worker_end() {
+    size_t page = static_cast<size_t>(getpagesize());
+    return gBase + ((gMemory + page - 1) & ~(page - 1));
+}
+#endif
 
 }  // namespace decoder
 
