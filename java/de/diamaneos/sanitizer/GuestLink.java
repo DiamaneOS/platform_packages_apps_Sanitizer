@@ -20,16 +20,12 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 
 /**
  * The Android end of the decoder VM's wire protocol (vm/proto.h). Everything the VM sends is hostile: every header
  * field is range-checked, every length is fixed by the request or by an earlier checked field, and nothing is
  * allocated before its size passed the checks. The only bytes taken without structure are the pixels, whose length
  * the checked header fixes, and they are checked too (no colour channel above alpha).
- *
- * <p>Text fields are ASCII only (each byte 0x20 to 0x7e or the field's narrower set), so no line or paragraph
- * separator, bidi control or zero-width character can reach a caller.
  *
  * <p>A reply that breaks any rule throws {@link ProtocolException}: the caller drops the link, restarts the VM and
  * answers its own caller with STATUS_UNAVAILABLE. Each call has one total deadline that covers the request and the
@@ -45,7 +41,6 @@ final class GuestLink implements Closeable {
     static final int REQUEST_MAGIC = 0x31305144; // "DQ01"
     static final int REPLY_MAGIC = 0x31305344; // "DS01"
     static final int END_MAGIC = 0x31304544; // "DE01"
-    static final int META_MAGIC = 0x31304d44; // "DM01"
 
     static final int OP_PING = 1;
     static final int OP_FRAMES = 6; // an animation: every frame, its duration and the loop count (vm/proto.h)
@@ -58,7 +53,6 @@ final class GuestLink implements Closeable {
     static final int GAIN_MAGIC = 0x31475344; // "DSG1"
     static final int OP_PROBE = 2;
     static final int OP_THUMBNAIL = 3;
-    static final int OP_METADATA = 4;
     static final int OP_HOOK = 5;
     /** A region of the stored image at full detail (vm/proto.h kOpRegion, region_args_ok). */
     static final int OP_REGION = 7;
@@ -98,11 +92,6 @@ final class GuestLink implements Closeable {
     static final int MAX_BUFFERED_BYTES = 32 << 20;
     static final int MAX_DIMENSION = 65535;
     static final int MAX_PIXELS = 8 << 20;
-
-    static final int META_BYTES = 1024;
-    static final int TEXT_CHARS = 256;
-    static final int NUMBER_CHARS = 32;
-    static final int ID_CHARS = 128;
 
     static final int HEADER_BYTES = 32;
     static final int END_BYTES = 8;
@@ -208,39 +197,17 @@ final class GuestLink implements Closeable {
         byte[] gainPixels; // its RGBA pixels, alpha 255
         int[] durations; // frames: each frame's time in milliseconds, pixels holds the frames one after another
         byte[] pixels; // thumbnail
-        Meta meta; // metadata
         long reserved; // budget taken for the pixels, given back by whoever ran the call
         boolean noBudget; // INTERNAL because the service had no memory for the pixels, not because a worker died
 
-        /** The checked values, for logs and test reports. Never the pixels or the metadata's text. */
+        /** The checked values, for logs and test reports. Never the pixels. */
         @Override
         public String toString() {
             return "Answer{status " + status + ", format " + format + ", " + width + "x" + height + ", extra " + extra
                     + (colorSpace != COLOR_SRGB ? ", colour space " + colorSpace : "")
-                    + (pixels != null ? ", " + pixels.length + " pixel bytes" : "") + (meta != null ? ", metadata" : "")
+                    + (pixels != null ? ", " + pixels.length + " pixel bytes" : "")
                     + (noBudget ? ", no budget" : "") + "}";
         }
-    }
-
-    /** The metadata record after its checks. Absent values are -1, NaN or "". */
-    static final class Meta {
-        int format;
-        int width;
-        int height;
-        int orientation;
-        long dateTakenMillis;
-        boolean offsetKnown;
-        double latitude;
-        double longitude;
-        int specialFormat;
-        String description;
-        String exposureTime;
-        String fNumber;
-        String iso;
-        String sceneCaptureType;
-        String documentId;
-        String instanceId;
-        String originalDocumentId;
     }
 
     /** Memory for the pixels of a reply, taken before they are allocated. */
@@ -301,10 +268,6 @@ final class GuestLink implements Closeable {
 
     Answer thumbnail(byte[] file, int len, int maxWidth, int maxHeight, long deadlineMillis) throws IOException {
         return call(OP_THUMBNAIL, maxWidth, maxHeight, file, len, 0, deadlineMillis);
-    }
-
-    Answer metadata(byte[] file, int len, long deadlineMillis) throws IOException {
-        return call(OP_METADATA, 0, 0, file, len, 0, deadlineMillis);
     }
 
     /** Any operation, with the file sent from a source in pieces. */
@@ -563,12 +526,6 @@ final class GuestLink implements Closeable {
                     held = 0;
                     return a;
                 }
-                case OP_METADATA:
-                    checkFormat(a.format);
-                    checkSize(a.width, a.height, MAX_DIMENSION, MAX_DIMENSION);
-                    check(a.extra == 0 && payload == META_BYTES, "metadata length");
-                    a.meta = parseMeta(readExact(META_BYTES, deadline), a.format, a.width, a.height);
-                    break;
                 default:
                     throw new IllegalArgumentException("op");
             }
@@ -680,106 +637,5 @@ final class GuestLink implements Closeable {
                 throw new ProtocolException("colour above alpha at pixel " + i / 4);
             }
         }
-    }
-
-    // --- The metadata record (vm/proto.h struct Meta) ---------------------------------------------------------------
-
-    static final int HAS_ORIENTATION = 1;
-    static final int HAS_DATE = 1 << 1;
-    static final int OFFSET_KNOWN = 1 << 2;
-    static final int HAS_GPS = 1 << 3;
-
-    static final int SPECIAL_GIF = 1;
-    static final int SPECIAL_MOTION_PHOTO = 2;
-    static final int SPECIAL_ANIMATED_WEBP = 3;
-    private static final int KNOWN_FLAGS = HAS_ORIENTATION | HAS_DATE | OFFSET_KNOWN | HAS_GPS;
-
-    // Dates the record may carry: 1900-01-01 to 9999-12-31 with a day of slack for the offset, and never more than a
-    // day in the future.
-    private static final long MIN_DATE = -2208988800000L - 86400000L;
-    private static final long MAX_DATE = 253402300799999L + 86400000L;
-
-    static Meta parseMeta(ByteBuffer b, int format, int width, int height) throws ProtocolException {
-        Meta m = new Meta();
-        check(b.getInt() == META_MAGIC && b.getInt() == 1, "record version");
-        int flags = b.getInt();
-        check((flags & ~KNOWN_FLAGS) == 0, "flags");
-        check(b.getInt() == format && b.getInt() == width && b.getInt() == height, "record size");
-        m.format = format;
-        m.width = width;
-        m.height = height;
-        m.orientation = b.getInt();
-        m.specialFormat = b.getInt();
-        m.dateTakenMillis = b.getLong();
-        int lat = b.getInt();
-        int lon = b.getInt();
-        if ((flags & HAS_ORIENTATION) != 0) {
-            check(m.orientation == 0 || m.orientation == 90 || m.orientation == 180 || m.orientation == 270,
-                    "orientation");
-        } else {
-            check(m.orientation == -1, "orientation without flag");
-        }
-        // GIF is always a GIF, an animated WebP is one, a motion photo is marked in its XMP (JPEG, PNG, WebP, HEIF,
-        // AVIF).
-        check(m.specialFormat == 0 || (m.specialFormat == SPECIAL_GIF && format == FORMAT_GIF)
-                || (m.specialFormat == SPECIAL_MOTION_PHOTO && (format == FORMAT_JPEG || format == FORMAT_PNG
-                        || format == FORMAT_WEBP || format == FORMAT_HEIF || format == FORMAT_AVIF))
-                || (m.specialFormat == SPECIAL_ANIMATED_WEBP && format == FORMAT_WEBP), "special format");
-        if ((flags & HAS_DATE) != 0) {
-            // Only the record's range: a date in the future is a fact about the file or this phone's clock, not
-            // about the link (DecodeChecks.dropFutureDate drops it later).
-            check(m.dateTakenMillis >= MIN_DATE && m.dateTakenMillis <= MAX_DATE, "date");
-        } else {
-            check(m.dateTakenMillis == -1 && (flags & OFFSET_KNOWN) == 0, "date without flag");
-        }
-        m.offsetKnown = (flags & OFFSET_KNOWN) != 0;
-        if ((flags & HAS_GPS) != 0) {
-            check(lat >= -900000000 && lat <= 900000000 && lon >= -1800000000 && lon <= 1800000000, "position");
-            m.latitude = lat / 1e7;
-            m.longitude = lon / 1e7;
-        } else {
-            check(lat == 0 && lon == 0, "position without flag");
-            m.latitude = Double.NaN;
-            m.longitude = Double.NaN;
-        }
-        m.description = text(b, TEXT_CHARS, GuestLink::printable);
-        m.exposureTime = text(b, NUMBER_CHARS, GuestLink::numberChar);
-        m.fNumber = text(b, NUMBER_CHARS, GuestLink::numberChar);
-        m.iso = text(b, NUMBER_CHARS, GuestLink::numberChar);
-        m.sceneCaptureType = text(b, NUMBER_CHARS, GuestLink::numberChar);
-        m.documentId = text(b, ID_CHARS, GuestLink::idChar);
-        m.instanceId = text(b, ID_CHARS, GuestLink::idChar);
-        m.originalDocumentId = text(b, ID_CHARS, GuestLink::idChar);
-        while (b.hasRemaining()) check(b.get() == 0, "reserved bytes");
-        return m;
-    }
-
-    private interface CharRule {
-        boolean ok(int c);
-    }
-
-    // A NUL-padded field: the text, then only NULs, at least one. Every text byte must pass the rule.
-    private static String text(ByteBuffer b, int cap, CharRule rule) throws ProtocolException {
-        byte[] f = new byte[cap];
-        b.get(f);
-        int len = 0;
-        while (len < cap && f[len] != 0) len++;
-        check(len < cap, "unterminated text");
-        for (int i = 0; i < len; i++) check(rule.ok(f[i] & 0xff), "text byte");
-        for (int i = len; i < cap; i++) check(f[i] == 0, "text padding");
-        return new String(f, 0, len, StandardCharsets.US_ASCII);
-    }
-
-    static boolean printable(int c) {
-        return c >= 0x20 && c <= 0x7e;
-    }
-
-    static boolean numberChar(int c) {
-        return (c >= '0' && c <= '9') || c == '.' || c == '/' || c == ' ';
-    }
-
-    static boolean idChar(int c) {
-        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '.'
-                || c == '-' || c == '_';
     }
 }

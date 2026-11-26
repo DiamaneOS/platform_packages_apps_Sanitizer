@@ -33,7 +33,6 @@ import de.diamaneos.sanitizer.decode.DecodeRequest;
 import de.diamaneos.sanitizer.decode.Frames;
 import de.diamaneos.sanitizer.decode.IDecodeService;
 import de.diamaneos.sanitizer.decode.ImageInfo;
-import de.diamaneos.sanitizer.decode.MetadataRecord;
 import de.diamaneos.sanitizer.decode.Thumbnail;
 
 import java.io.IOException;
@@ -52,7 +51,8 @@ import java.util.concurrent.TimeoutException;
  * de.diamaneos.sanitizer.action.DECODE. One instance serves every user and profile (singleUser). Callers need the
  * DECODE permission (signature or privileged, allowlisted) and must be on the application's own list. The service
  * reads the caller's file as opaque bytes and hands it to the VM: it never parses it. Every failure answers
- * STATUS_UNAVAILABLE or a VM status, so callers fail closed. There is no setting or flag that turns any of this off.
+ * STATUS_UNAVAILABLE, STATUS_NO_ROOM or a VM status, so callers fail closed. There is no setting or flag that turns
+ * any of this off.
  *
  * <p>Every request is of one Android user, its owner user ({@link #ownerUser}), and is shared or per-user content
  * ({@link #shared}), as Android decodes it: the VM holds per-user content of one user at a time, shared images go
@@ -310,9 +310,10 @@ public final class DecodeService extends Service {
             FdChannel.Input in = read(request, op, lane);
             if (in == null) return failed; // the read did not end in time: unavailable
             if (in.status != FdChannel.Input.OK) {
-                // Only a file too large is a verdict. No memory now, a slow or failed read or a turn to wait for is
-                // "try again later".
-                failed.status = in.status == FdChannel.Input.TOO_LARGE ? GuestLink.INVALID : Decoder.UNAVAILABLE;
+                // Only a file too large is a verdict. No memory now is "try again shortly", a slow or failed read or
+                // a turn to wait for is "try again later".
+                failed.status = in.status == FdChannel.Input.TOO_LARGE ? GuestLink.INVALID
+                        : in.status == FdChannel.Input.NO_MEMORY ? Decoder.NO_ROOM : Decoder.UNAVAILABLE;
                 return failed;
             }
             Decoder.Request r = new Decoder.Request(op, a, b, in.data, in.len, in.reserved, lane, waiting, deadline);
@@ -333,12 +334,9 @@ public final class DecodeService extends Service {
     // Reads the caller's file on a reader thread, waiting at most READ_MILLIS. Null when it did not end in time: the
     // thread stays stuck in the read, counted against the lane until it ends, and gives back its memory then.
     private FdChannel.Input read(DecodeRequest request, int op, String lane) {
-        // A probe reads the head. A thumbnail of a large local JPEG or PNG streams. Metadata of a file too large to
-        // hold reads the head too: a JPEG or PNG keeps its metadata before its image data.
+        // A probe reads the head. A thumbnail of a large local JPEG or PNG streams.
         boolean head = op == GuestLink.OP_PROBE;
         int max = head ? IDecodeService.MAX_PROBE_BYTES : IDecodeService.MAX_BUFFERED_BYTES;
-        // Decided on the reader thread from fstat, which can stall on FUSE too.
-        long headAbove = op == GuestLink.OP_METADATA ? IDecodeService.MAX_BUFFERED_BYTES : Long.MAX_VALUE;
         boolean stream = op == GuestLink.OP_THUMBNAIL || op == GuestLink.OP_REGION;
         long deadline = SystemClock.uptimeMillis() + READ_MILLIS;
         FdChannel channel = new FdChannel(request.file);
@@ -349,7 +347,7 @@ public final class DecodeService extends Service {
             FdChannel.Input in = stream ? channel.streamInput(IDecodeService.MAX_BUFFERED_BYTES,
                     IDecodeService.MAX_INPUT_BYTES, deadline, mDecoder, lane) : null;
             if (in == null) {
-                in = channel.readInput(max, head, headAbove, IDecodeService.MAX_PROBE_BYTES, deadline, mDecoder, lane);
+                in = channel.readInput(max, head, deadline, mDecoder, lane);
             }
             // A raw camera file's size is its preview's, which can lie beyond the head: probed whole (up to the
             // buffered cap), as Android's codec reads it, when the file can be read again from its start.
@@ -420,6 +418,7 @@ public final class DecodeService extends Service {
             case GuestLink.OK: return IDecodeService.STATUS_OK;
             case GuestLink.UNSUPPORTED: return IDecodeService.STATUS_UNSUPPORTED;
             case GuestLink.INVALID: return IDecodeService.STATUS_INVALID;
+            case Decoder.NO_ROOM: return IDecodeService.STATUS_NO_ROOM;
             default: return IDecodeService.STATUS_UNAVAILABLE;
         }
     }
@@ -570,19 +569,6 @@ public final class DecodeService extends Service {
         }
 
         @Override
-        public MetadataRecord readMetadata(DecodeRequest request) {
-            checkCaller();
-            final int owner = ownerUser(request);
-            try {
-                return metadata(DecodeService.this.run(request, owner, GuestLink.OP_METADATA, 0, 0));
-            } catch (Throwable t) {
-                Log.e(TAG, "readMetadata", t);
-                Decoder.Request r = new Decoder.Request(GuestLink.OP_METADATA, 0, 0, null, 0, 0, "", false, 0);
-                return metadata(r);
-            }
-        }
-
-        @Override
         public void prepare(DecodeRequest request) {
             // A hint, one way: the user is the caller's (ownerUser), and shared images need no VM of their own.
             try {
@@ -634,8 +620,8 @@ public final class DecodeService extends Service {
             int held = 0;
             for (Held h : mHandles.values()) if (h.uid == uid && h.owner == owner) held++;
             long bytes = a.pixels.length + (a.gainPixels != null ? a.gainPixels.length : 0);
-            if (held >= MAX_HANDLES_PER_UID || !mDecoder.reserve(handleBudget(uid, owner), bytes)) {
-                t.status = IDecodeService.STATUS_UNAVAILABLE;
+            if (!keep(held, uid, owner, bytes)) {
+                t.status = IDecodeService.STATUS_NO_ROOM;
                 return t;
             }
             t.width = a.width;
@@ -689,8 +675,8 @@ public final class DecodeService extends Service {
             expire();
             int held = 0;
             for (Held h : mHandles.values()) if (h.uid == uid && h.owner == owner) held++;
-            if (held >= MAX_HANDLES_PER_UID || !mDecoder.reserve(handleBudget(uid, owner), a.pixels.length)) {
-                f.status = IDecodeService.STATUS_UNAVAILABLE;
+            if (!keep(held, uid, owner, a.pixels.length)) {
+                f.status = IDecodeService.STATUS_NO_ROOM;
                 return f;
             }
             f.width = a.width;
@@ -718,56 +704,21 @@ public final class DecodeService extends Service {
         return f;
     }
 
+    // Whether a caller that holds this many handles may keep one more of this many bytes. A refusal is NO_ROOM: the
+    // caller's handles are released or expire soon. With mHandles held.
+    private boolean keep(int held, int uid, int owner, long bytes) {
+        String lane = handleBudget(uid, owner);
+        if (held >= MAX_HANDLES_PER_UID) {
+            mDecoder.refused(Decoder.FOR_HANDLE, lane, bytes, "the caller holds " + held + " decoded images");
+            return false;
+        }
+        return mDecoder.reserve(lane, bytes, Decoder.FOR_HANDLE);
+    }
+
     // With mHandles held.
     private void drop(long handle, Held h) {
         mHandles.remove(handle);
         mDecoder.release(h.budget, h.bytes());
-    }
-
-    static MetadataRecord metadata(Decoder.Request r) {
-        MetadataRecord m = new MetadataRecord();
-        m.status = status(r.status);
-        m.orientation = -1;
-        m.dateTakenMillis = -1;
-        m.latitude = Double.NaN;
-        m.longitude = Double.NaN;
-        m.description = "";
-        m.exposureTime = "";
-        m.fNumber = "";
-        m.iso = "";
-        m.sceneCaptureType = "";
-        m.documentId = "";
-        m.instanceId = "";
-        m.originalDocumentId = "";
-        if (m.status != IDecodeService.STATUS_OK || r.answer == null || r.answer.meta == null) {
-            if (m.status == IDecodeService.STATUS_OK) m.status = IDecodeService.STATUS_INVALID;
-            return m;
-        }
-        GuestLink.Meta v = r.answer.meta;
-        m.format = v.format;
-        m.width = v.width;
-        m.height = v.height;
-        m.orientation = v.orientation;
-        m.dateTakenMillis = v.dateTakenMillis;
-        m.offsetKnown = v.offsetKnown;
-        m.latitude = v.latitude;
-        m.longitude = v.longitude;
-        m.description = v.description;
-        m.exposureTime = v.exposureTime;
-        m.fNumber = v.fNumber;
-        m.iso = v.iso;
-        m.sceneCaptureType = v.sceneCaptureType;
-        m.documentId = v.documentId;
-        m.instanceId = v.instanceId;
-        m.originalDocumentId = v.originalDocumentId;
-        m.specialFormat = v.specialFormat;
-        DecodeChecks.dropFutureDate(m, System.currentTimeMillis());
-        if (DecodeChecks.check(m, System.currentTimeMillis()) != null) {
-            Decoder.Request bad = new Decoder.Request(GuestLink.OP_METADATA, 0, 0, null, 0, 0, "", false, 0);
-            bad.status = GuestLink.INVALID;
-            return metadata(bad);
-        }
-        return m;
     }
 
     // With mHandles held.

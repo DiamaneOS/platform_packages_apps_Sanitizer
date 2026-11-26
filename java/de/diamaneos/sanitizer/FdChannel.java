@@ -177,7 +177,7 @@ final class FdChannel implements GuestLink.Channel {
         }
         if (size <= maxBuffered || size > maxStreamed || !onLocalDevice(dev) || !jpegOrPng()) return null;
         Input in = new Input();
-        if (!budget.reserve(lane, STREAM_RESERVE)) {
+        if (!budget.reserve(lane, STREAM_RESERVE, Decoder.FOR_INPUT)) {
             in.status = Input.NO_MEMORY;
             return in;
         }
@@ -345,11 +345,6 @@ final class FdChannel implements GuestLink.Channel {
      * reads (FUSE files) are bounded by the caller, which runs this on a reader thread with a deadline.
      */
     Input readInput(int max, boolean prefix, long deadline, Decoder budget, String lane) {
-        return readInput(max, prefix, Long.MAX_VALUE, max, deadline, budget, lane);
-    }
-
-    /** As above, and a regular file longer than headAbove is read only to its first headMax bytes (its head). */
-    Input readInput(int max, boolean prefix, long headAbove, int headMax, long deadline, Decoder budget, String lane) {
         Input in = new Input();
         long size = -1;
         // A regular file is read at offsets from where it stands (pread), never moving its offset, which every copy
@@ -366,16 +361,12 @@ final class FdChannel implements GuestLink.Channel {
             size = -1;
             base = -1;
         }
-        if (size > headAbove) {
-            max = headMax;
-            prefix = true;
-        }
         if (size > max && !prefix) {
             in.status = Input.TOO_LARGE;
             return in;
         }
         int cap = size >= 0 ? (int) Math.min(size + 1, (long) max + 1) : Math.min(64 * 1024, max + 1);
-        if (!budget.reserve(lane, cap)) {
+        if (!budget.reserve(lane, cap, Decoder.FOR_INPUT)) {
             in.status = Input.NO_MEMORY;
             return in;
         }
@@ -390,7 +381,7 @@ final class FdChannel implements GuestLink.Channel {
                     // Doubling, but from a quarter of the cap straight to the cap: the old and the new buffer
                     // together stay within a lane's share (Decoder.MAX_LANE_BYTES).
                     int next = buf.length >= max / 4 ? max + 1 : (int) Math.min((long) buf.length * 2, (long) max + 1);
-                    if (!budget.reserve(lane, next)) {
+                    if (!budget.reserve(lane, next, Decoder.FOR_INPUT)) {
                         in.status = Input.NO_MEMORY;
                         return in;
                     }

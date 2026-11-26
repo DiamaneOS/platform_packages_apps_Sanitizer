@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-// /init of the decoder VM: a raw protected VM with our own kernel and nothing else in it. This one static program is
-// the whole userspace. It serves the decode service on Android over one vsock stream (proto.h).
+// /init of the decoder VM: a raw protected VM with the DiamaneOS kernel and nothing else in it. This one static
+// program is the whole userspace. It serves the decode service on Android over one vsock stream (proto.h).
 //
 // For each file it forks a fresh worker. Before the worker parses a single byte it closes every file descriptor but
 // its output pipe, caps CPU time, address space, files and processes, drops to an unprivileged user, sets no new
@@ -1568,7 +1568,7 @@ constexpr size_t kPrefixBytes = 1u << 20;
                : arena_short()      ? (gSmallLane ? kExitBigLane : kExitBusy)
                                     : kExitDecodeFailed;
     };
-    // A streamed JPEG or PNG (thumbnail or metadata): its start into the arena, the rest stays in the pipe.
+    // A streamed JPEG or PNG (thumbnail or region): its start into the arena, the rest stays in the pipe.
     Src stream = {nullptr, 0, 0, -1, 0};
     if (in >= 0) {
         size_t want = static_cast<size_t>(std::min<uint64_t>(rq.inputLen, kPrefixBytes));
@@ -1607,15 +1607,6 @@ constexpr size_t kPrefixBytes = 1u << 20;
     memset(m, 0, sizeof(*m));
     m->orientation = -1;
     m->dateTakenMillis = -1;
-    if (rq.op == kOpMetadata) {
-        m->magic = kMetaMagic;
-        m->version = 1;
-        m->format = format;
-        read_metadata(data, size, format, m);
-        if (!decode(0, 0, true, &m->width, &m->height)) worker_exit(failed());
-        if (gOutcome.jpegPreview) m->format = kFormatJpeg;
-        worker_exit(write_all(0, m, sizeof(*m)) ? kExitOk : kExitDecodeFailed);
-    }
     if (rq.op == kOpFrames) {
         // An animation, frame by frame: GIF and WebP, as Android's pickers play them. Never turned or mirrored.
         FramesFn fn = format == kFormatGif ? frames_gif : format == kFormatWebp ? frames_webp : nullptr;
@@ -2219,24 +2210,6 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         return send_reply(c, kOk, fmt, pw, ph, anim, 0) && send_end(c, kOk);
     }
 
-    if (rq.op == kOpMetadata) {
-        Meta m;
-        ssize_t n = worker_read(w, &m, sizeof(m), w->deadline, kIdleMs);
-        Ended e = end_worker(w, n != static_cast<ssize_t>(sizeof(m)));
-        if (retry_busy(e, rq, format, w)) {
-            wipe(&m, sizeof(m));
-            return serve_worker(c, rq, format, hook, w);
-        }
-        bool ok = e == Ended::kClean && n == static_cast<ssize_t>(sizeof(m)) && m.magic == kMetaMagic &&
-                  m.version == 1 && reported_format_ok(format, m.format) && m.width != 0 && m.height != 0 &&
-                  m.width <= kMaxDimension && m.height <= kMaxDimension;
-        bool sent = ok ? send_reply(c, kOk, m.format, m.width, m.height, 0, sizeof(m)) &&
-                                 write_all(c, &m, sizeof(m)) && send_end(c, kOk)
-                       : send_failure(c, e == Ended::kClean ? kInvalid : status_of(e));
-        wipe(&m, sizeof(m));
-        return sent;
-    }
-
     if (rq.op == kOpFrames) return serve_frames(c, rq, format, w);
 
     // Thumbnail (and the test hooks, which answer as a 1x1 or 2x1 thumbnail): header, exact pixels, trailer.
@@ -2369,8 +2342,8 @@ bool serve_one(int c) {
 #else
     bool hook = false;
 #endif
-    if (rq.op != kOpPing && rq.op != kOpProbe && rq.op != kOpThumbnail && rq.op != kOpMetadata &&
-        rq.op != kOpFrames && rq.op != kOpRegion && !hook) {
+    if (rq.op != kOpPing && rq.op != kOpProbe && rq.op != kOpThumbnail && rq.op != kOpFrames && rq.op != kOpRegion &&
+        !hook) {
         return false;
     }
     // A JPEG or PNG thumbnail of a file larger than kMaxBufferedBytes streams: the file goes to the worker as it

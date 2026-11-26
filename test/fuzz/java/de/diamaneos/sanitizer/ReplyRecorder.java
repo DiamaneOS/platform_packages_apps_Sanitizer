@@ -31,8 +31,8 @@ import java.util.stream.Stream;
 
 /**
  * Records what the real VM program answers, as GuestLinkFuzz seeds: decoder_vm_hosttest (the VM's /init built for the
- * build machine, its broker on a Unix socket) is asked for a probe, a thumbnail, the metadata, the frames and a
- * region of each image in a folder, and every reply is written as it came, in GuestLinkFuzz's raw mode with the
+ * build machine, its broker on a Unix socket) is asked for a probe, a thumbnail, the frames and a region of each
+ * image in a folder, and every reply is written as it came, in GuestLinkFuzz's raw mode with the
  * request that got it.
  *
  * <p>{@code java ... de.diamaneos.sanitizer.ReplyRecorder SOCKET IMAGE_DIR OUT_DIR [MAX_REPLY_BYTES]}
@@ -81,13 +81,12 @@ public final class ReplyRecorder {
             }).sorted().forEach(files::add);
         }
         int written = 0;
-        // Ops in GuestLinkFuzz.OPS order: ping 0, probe 1, thumbnail 2, metadata 3, hook 4, frames 5, region 6.
+        // Ops in GuestLinkFuzz.OPS order: ping 0, probe 1, thumbnail 2, hook 3, frames 4, region 5.
         int[][] asks = {
             {1, GuestLink.OP_PROBE, 1, 1, 0, 0, 0},
             {2, GuestLink.OP_THUMBNAIL, 192, 128, 0, 0, 0},
-            {3, GuestLink.OP_METADATA, 1, 1, 0, 0, 0},
-            {5, GuestLink.OP_FRAMES, 96, 96, 0, 0, 0},
-            {6, GuestLink.OP_REGION, 0, 0, 64, 48, 2},
+            {4, GuestLink.OP_FRAMES, 96, 96, 0, 0, 0},
+            {5, GuestLink.OP_REGION, 0, 0, 64, 48, 2},
         };
         for (Path f : files) {
             byte[] file = Files.readAllBytes(f);

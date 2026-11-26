@@ -14,10 +14,11 @@
  * limitations under the License.
  */
 
-// Metadata for MediaProvider, read inside the locked-down worker: EXIF (JPEG APP1, PNG eXIf, WebP EXIF, the HEIF and
-// AVIF Exif item, a DNG's own TIFF structure) and three XMP identifiers plus the motion photo marker. No allocation, every offset checked against the buffer with 64-bit
-// arithmetic, fixed limits on segments, chunks and IFD entries. Text goes into the fixed record only when it passes the
-// field's rule, so a hostile file can at worst leave fields empty or pick values within the rules.
+// Image metadata, read inside the locked-down worker: EXIF (JPEG APP1, PNG eXIf, WebP EXIF, the HEIF and AVIF Exif
+// item, a DNG's own TIFF structure) and three XMP identifiers plus the motion photo marker. No allocation, every offset
+// checked against the buffer with 64-bit arithmetic, fixed limits on segments, chunks and IFD entries. Text goes into
+// the fixed record only when it passes the field's rule, so a hostile file can at worst leave fields empty or pick
+// values within the rules.
 
 #include "meta.h"
 
@@ -54,7 +55,7 @@ const uint8_t* find(Span s, const char* needle, uint64_t from) {
     return nullptr;
 }
 
-// --- Field rules (the same rules Android checks again) --------------------------------------------------------------
+// --- Field rules ----------------------------------------------------------------------------------------------------
 
 bool printable(uint8_t c) {
     return c >= 0x20 && c <= 0x7e;
@@ -92,7 +93,7 @@ void put_uint(char* dst, uint32_t cap, uint64_t v) {
     put_text(dst, cap, reinterpret_cast<const uint8_t*>(tmp + i), sizeof(tmp) - i, number_char);
 }
 
-// "num/den", as the rational stands in the file. Android turns it into the caller's own number format.
+// "num/den", as the rational stands in the file.
 void put_rational(char* dst, uint32_t cap, uint32_t num, uint32_t den) {
     char a[16], b[16];
     memset(dst, 0, cap);
@@ -445,7 +446,7 @@ void read_png(Span s, Meta* m) {
 }
 
 // RIFF chunks of a WebP file: EXIF (with or without the "Exif\0\0" prefix some writers add), XMP, and the animation
-// flag of VP8X for MediaProvider's special format.
+// flag of VP8X for the special format.
 void read_webp(Span s, Meta* m) {
     ExifState st;
     uint64_t at = 12;
@@ -491,7 +492,7 @@ void read_metadata(const uint8_t* data, size_t size, uint32_t format, Meta* m, b
         case kFormatGif: m->specialFormat = kSpecialGif; break;
         case kFormatHeif: case kFormatAvif: heif_metadata(data, size, m, &heifMirror); break;
         case kFormatDng: read_exif_block(data, size, m); break;
-        default: break;  // BMP, ICO and WBMP carry no metadata MediaProvider reads
+        default: break;  // BMP, ICO and WBMP carry no metadata read here
     }
     if (mirror != nullptr) *mirror = format == kFormatHeif || format == kFormatAvif ? heifMirror : sMirror;
 }

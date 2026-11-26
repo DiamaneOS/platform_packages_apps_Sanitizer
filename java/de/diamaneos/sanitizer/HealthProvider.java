@@ -32,8 +32,9 @@ import java.io.PrintWriter;
  * <pre>adb shell dumpsys activity provider de.diamaneos.sanitizer/.HealthProvider health</pre>
  *
  * It goes through the real path: the decoder VM is started through the custom VM API by reflection, from the signed
- * kernel and initramfs in the virtualization APEX, and decodes three built-in images. The last line is "health ok" or
- * "health FAIL". It holds no data and answers no queries.
+ * kernel and initramfs in the virtualization APEX, and decodes two built-in images. It also prints how many requests
+ * were refused for want of memory since the service started, per kind. The last line is "health ok" or "health FAIL". It holds no
+ * data and answers no queries.
  */
 public final class HealthProvider extends ContentProvider {
     @Override
@@ -53,8 +54,7 @@ public final class HealthProvider extends ContentProvider {
         Decoder.Request ping = call(d, GuestLink.OP_PING, 0, 0, null, 60000);
         ok &= line(pw, "vm start", ping.status == GuestLink.OK, (SystemClock.uptimeMillis() - t0) + " ms"
                 + (ping.status == GuestLink.OK || d.vm().lastError().isEmpty() ? "" : ": " + d.vm().lastError()));
-        // The vCPUs the VM really has (its ping counts them): two for the two lanes, through our VM framework's
-        // count. A framework without it (a rebase that lost vm-vcpus) shows here instead of passing unseen.
+        // The vCPUs the VM really has (its ping counts them): two for the two lanes.
         int online = ping.answer != null ? ping.answer.extra : 0;
         ok &= line(pw, "vcpus", !d.vm().lanes() || online == GuestVm.LANE_VCPUS,
                 online + " online, asked " + d.vm().cpus());
@@ -64,15 +64,12 @@ public final class HealthProvider extends ContentProvider {
         Decoder.Request jpg = call(d, GuestLink.OP_THUMBNAIL, 8, 8, HealthImages.JPEG, 30000);
         ok &= line(pw, "jpeg thumbnail", jpg.status == GuestLink.OK && jpg.answer != null
                 && jpg.answer.width == 8 && jpg.answer.height == 8, describe(jpg));
-        Decoder.Request meta = call(d, GuestLink.OP_METADATA, 0, 0, HealthImages.EXIF_JPEG, 30000);
-        GuestLink.Meta m = meta.answer != null ? meta.answer.meta : null;
-        ok &= line(pw, "metadata", meta.status == GuestLink.OK && m != null && m.orientation == 90
-                && "Holiday shot".equals(m.description) && m.dateTakenMillis == 1794904890123L
-                && "xmp.did:1234-abcd".equals(m.documentId), m == null ? "status " + meta.status
-                        : "orientation " + m.orientation + ", date " + m.dateTakenMillis);
         Decoder.Request bad = call(d, GuestLink.OP_THUMBNAIL, 8, 8, new byte[] {(byte) 0xff, (byte) 0xd8, (byte) 0xff,
             0, 1, 2, 3}, 30000);
         ok &= line(pw, "broken jpeg refused", bad.status == GuestLink.INVALID, "status " + bad.status);
+        int[] refused = d.refusals();
+        pw.println("no room since start: " + refused[Decoder.FOR_INPUT] + " at read, " + refused[Decoder.FOR_REPLY]
+                + " at reply, " + refused[Decoder.FOR_HANDLE] + " for handles");
         pw.println(ok ? "health ok" : "health FAIL");
     }
 

@@ -15,8 +15,8 @@
  */
 
 // The wire protocol between the decode service on Android and the broker in the protected VM, over one vsock stream.
-// Little endian, fixed headers, one request and one reply at a time. Android parses only these headers, the pixels
-// (whose length the header fixes) and the fixed metadata record. GuestLink.java mirrors every constant here.
+// Little endian, fixed headers, one request and one reply at a time. Android parses only these headers and the pixels
+// (whose length the header fixes). GuestLink.java mirrors every constant here.
 //
 //   request:  Request header, then inputLen bytes of the file.
 //   reply:    Reply header, then payloadLen bytes, then an End trailer. A worker that fails after the header was
@@ -35,13 +35,11 @@ constexpr uint32_t kSmallPort = 5686;  // the small lane, beside it: small files
 constexpr uint32_t kRequestMagic = 0x31305144;  // "DQ01"
 constexpr uint32_t kReplyMagic = 0x31305344;    // "DS01"
 constexpr uint32_t kEndMagic = 0x31304544;      // "DE01"
-constexpr uint32_t kMetaMagic = 0x31304d44;     // "DM01"
 
 enum Op : uint32_t {
     kOpPing = 1,       // no input, reply payload 0
     kOpProbe = 2,      // format, size, animation (GIF, WebP, PNG, HEIF and AVIF only), no pixels
     kOpThumbnail = 3,  // pixels fitting arg0 x arg1, payload width * height * 4 premultiplied RGBA
-    kOpMetadata = 4,   // payload: one Meta record
     kOpHook = 5,       // test builds only: arg0 selects a lockdown hook
     kOpFrames = 6,     // an animation (GIF, WebP): every frame fitting arg0 x arg1, see kMaxFrames
     kOpRegion = 7,     // a region of the stored image at full detail, see region_args_ok
@@ -161,8 +159,7 @@ struct End {
 };
 static_assert(sizeof(End) == 8);
 
-// Text fields are NUL-padded. Android checks every byte against the field's rule and rejects the whole record when
-// one field breaks it.
+// Text fields are NUL-padded.
 constexpr uint32_t kTextChars = 256;   // printable ASCII
 constexpr uint32_t kNumberChars = 32;  // 0-9 . / space
 constexpr uint32_t kIdChars = 128;     // A-Z a-z 0-9 : . - _

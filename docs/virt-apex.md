@@ -1,14 +1,14 @@
 # The decoder VM in the virtualization APEX
 
-The decode service starts a raw protected VM: our own guest kernel and a one-program initramfs (`vm/`). pvmfw boots
-it only when the kernel's AVB hash footer is signed with the key pvmfw trusts, and that footer also covers the
+The decode service starts a raw protected VM: the DiamaneOS guest kernel and a one-program initramfs (`vm/`). pvmfw
+boots it only when the kernel's AVB hash footer is signed with the key pvmfw trusts, and that footer also covers the
 initramfs (an `initrd_normal` and an `initrd_debug` hash descriptor).
 
-Release signing replaces pvmfw's trusted key with the virtualization APEX's payload key (`avb.pem` in our signer) and
-`sign_virt_apex.py` signs the guest kernels inside the APEX again with that key. A kernel shipped anywhere else would
-keep the build's test key, and a release build's pvmfw would refuse it. So the decoder VM's two files go into the APEX
-and are signed the way the filesystem VM's are: the shared DiamaneOS guest kernel, signed once per VM over that VM's
-initramfs. Our signer needs no change: it already passes `avb.pem` as the APEX's payload key.
+Release signing replaces pvmfw's trusted key with the virtualization APEX's payload key (`avb.pem` in the release
+signer) and `sign_virt_apex.py` signs the guest kernels inside the APEX again with that key. A kernel shipped anywhere
+else would keep the build's test key, and a release build's pvmfw would refuse it. So the decoder VM's two files go
+into the APEX and are signed the way the filesystem VM's are: the shared DiamaneOS guest kernel, signed once per VM
+over that VM's initramfs. The signer needs no change: it already passes `avb.pem` as the APEX's payload key.
 
 ## Changes in packages/modules/Virtualization (the DiamaneOS fork)
 
@@ -51,7 +51,7 @@ The VM framework offers only one vCPU or one per host CPU. `VirtualMachineCustom
 to virtmgr as a CPU count topology. virtmgr (`android/virtmgr/src/crosvm.rs`) takes one vCPU as before, without
 asking the host, and any other count from 2 up to the host's CPUs (`checked_cpu_count`, unit tested). Anything else
 is an error. The service asks for two through reflection, and the health check reports the vCPUs the VM really has
-(the VM's ping counts them), so a framework without the count shows there.
+(the VM's ping counts them).
 
 ## Checks
 

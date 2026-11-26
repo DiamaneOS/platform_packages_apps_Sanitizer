@@ -18,6 +18,9 @@ package android.util;
 
 /** Host checks only: Android's Log as Decoder uses it, quiet, so it compiles with a plain JDK. */
 public final class Log {
+    /** Told every warning line (tag, message) while set: a check reads what the service logs. */
+    public static volatile java.util.function.BiConsumer<String, String> sWarnings;
+
     private Log() {}
 
     public static int i(String tag, String msg) {
@@ -25,6 +28,8 @@ public final class Log {
     }
 
     public static int w(String tag, String msg) {
+        java.util.function.BiConsumer<String, String> sink = sWarnings;
+        if (sink != null) sink.accept(tag, msg);
         return 0;
     }
 

@@ -26,20 +26,20 @@ import java.util.Random;
  * Fuzz target: the decode service's reading of the decoder VM's replies (GuestLink, the real class) on one link,
  * for up to three calls in a row. The input picks the calls, how the VM's bytes arrive (whole or in drips), whether
  * the pixel budget is granted, and the replies: either raw bytes, or replies built from fuzzed fields in the shape
- * vm/proto.h gives them, with pixels, gain maps, frames and metadata records made from a few input bytes, so that
- * large images cost little input.
+ * vm/proto.h gives them, with pixels, gain maps and frames made from a few input bytes, so that large images cost
+ * little input.
  *
  * <p>Every call must end in a ProtocolException that breaks the link, or in an answer that meets vm/proto.h, checked
  * here on its own: statuses, formats, sizes within the request's box, pixel lengths and premultiplied pixels, gain
- * maps, frames, metadata fields, the bytes the answer took from the stream (header, payload, trailer, nothing more),
- * and the pixel budget (held exactly while the answer holds pixels, never leaked). A link kept after a call is in
- * step with the stream: the next call reads the next reply.
+ * maps, frames, the bytes the answer took from the stream (header, payload, trailer, nothing more), and the pixel
+ * budget (held exactly while the answer holds pixels, never leaked). A link kept after a call is in step with the
+ * stream: the next call reads the next reply.
  */
 public final class GuestLinkFuzz {
     public static final String[] COVERED = {"de.diamaneos.sanitizer.GuestLink"};
 
     public static final byte[][] DICTIONARY = {
-        le(GuestLink.REPLY_MAGIC), le(GuestLink.END_MAGIC), le(GuestLink.META_MAGIC), le(GuestLink.GAIN_MAGIC),
+        le(GuestLink.REPLY_MAGIC), le(GuestLink.END_MAGIC), le(GuestLink.GAIN_MAGIC),
         le(GuestLink.REQUEST_MAGIC), le(GuestLink.MAX_PIXELS), le(GuestLink.MAX_FRAMES_BYTES), le(GuestLink.MAX_FRAMES),
         le(GuestLink.MAX_DIMENSION), le(GuestLink.MIRRORED), le(GuestLink.MIRRORED | 90),
     };
@@ -84,7 +84,7 @@ public final class GuestLinkFuzz {
         }
     }
 
-    /** The link in memory: replies from one stream, at most {@code drip} bytes a read; requests recorded. */
+    /** The link in memory: replies from one stream, at most {@code drip} bytes a read, requests recorded. */
     static final class Mem implements GuestLink.Channel {
         final byte[] replies;
         final int drip;
@@ -157,8 +157,8 @@ public final class GuestLinkFuzz {
         if (!ok) throw new AssertionError(what);
     }
 
-    static final int[] OPS = {GuestLink.OP_PING, GuestLink.OP_PROBE, GuestLink.OP_THUMBNAIL, GuestLink.OP_METADATA,
-            GuestLink.OP_HOOK, GuestLink.OP_FRAMES, GuestLink.OP_REGION};
+    static final int[] OPS = {GuestLink.OP_PING, GuestLink.OP_PROBE, GuestLink.OP_THUMBNAIL, GuestLink.OP_HOOK,
+            GuestLink.OP_FRAMES, GuestLink.OP_REGION};
 
     /** One planned call and its request's arguments. */
     static final class Call {
@@ -305,53 +305,6 @@ public final class GuestLinkFuzz {
     static final float[] ODD = {Float.NaN, Float.POSITIVE_INFINITY, 0, -1, 1f / 65536, 1f / 70000, 65536, 70000, 16,
             16.5f, 1.5f, 0.5f};
 
-    /** A metadata record (vm/proto.h struct Meta) from fuzzed fields, mostly sound. */
-    static byte[] meta(In in, int format, int width, int height) {
-        ByteBuffer m = ByteBuffer.allocate(GuestLink.META_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        int c = in.u8();
-        int flags = in.u8() & 15;
-        if (c % 16 == 0) flags = in.i32();
-        m.putInt(c % 32 == 1 ? in.i32() : GuestLink.META_MAGIC);
-        m.putInt(c % 32 == 2 ? in.i32() : 1);
-        m.putInt(flags);
-        m.putInt(c % 32 == 3 ? format(in) : format);
-        m.putInt(c % 32 == 4 ? in.i32() : width);
-        m.putInt(height);
-        int orientation = (flags & GuestLink.HAS_ORIENTATION) != 0 ? new int[] {0, 90, 180, 270, 45, -1}[in.u8() % 6] : -1;
-        if (c % 32 == 5) orientation = in.i32();
-        m.putInt(orientation);
-        m.putInt(in.u8() % 5);
-        long date = (flags & GuestLink.HAS_DATE) != 0 ? new long[] {0, 1700000000000L, -2208988800000L - 86400000L,
-                253402300799999L + 86400000L, Long.MIN_VALUE, -2208988800000L - 86400001L}[in.u8() % 6] : -1;
-        m.putLong(date);
-        boolean gps = (flags & GuestLink.HAS_GPS) != 0;
-        m.putInt(gps ? new int[] {0, 900000000, -900000000, 900000001, in.i32()}[in.u8() % 5] : (c % 32 == 6 ? 1 : 0));
-        m.putInt(gps ? new int[] {0, 1800000000, -1800000000, -1800000001, in.i32()}[in.u8() % 5] : 0);
-        text(m, in, GuestLink.TEXT_CHARS, "Holiday at the sea, 2026 (c) A. B.");
-        for (int i = 0; i < 4; i++) text(m, in, GuestLink.NUMBER_CHARS, "1/250");
-        for (int i = 0; i < 3; i++) text(m, in, GuestLink.ID_CHARS, "xmp.did:0123-abcd_EF.9");
-        if (in.u8() % 16 == 0) m.put(GuestLink.META_BYTES - 1 - in.u8() % 208, (byte) (1 + in.u8() % 255));
-        return m.array();
-    }
-
-    static void text(ByteBuffer m, In in, int cap, String sound) {
-        byte[] f = new byte[cap];
-        int c = in.u8();
-        if (c < 128) {
-            byte[] s = sound.getBytes(java.nio.charset.StandardCharsets.US_ASCII);
-            System.arraycopy(s, 0, f, 0, Math.min(s.length, cap - 1));
-        } else if (c < 160) {
-            for (int i = 0; i < cap; i++) f[i] = (byte) ('0' + i % 10); // no terminating NUL
-        } else if (c < 200) {
-            int n = Math.min(cap - 1, in.u8());
-            for (int i = 0; i < n; i++) f[i] = (byte) in.u8();
-        } else {
-            f[0] = 'a';
-            f[2] = 'b'; // a byte after the padding started
-        }
-        m.put(f);
-    }
-
     /** One reply to c, in vm/proto.h's shape with fuzzed fields. */
     static void reply(In in, Call c, Out o) {
         int form = in.u8();
@@ -374,12 +327,6 @@ public final class GuestLinkFuzz {
                     width = side(in, GuestLink.MAX_DIMENSION);
                     height = side(in, GuestLink.MAX_DIMENSION);
                     extra = in.u8() % 3;
-                    break;
-                case GuestLink.OP_METADATA:
-                    format = format(in);
-                    width = side(in, GuestLink.MAX_DIMENSION);
-                    height = side(in, GuestLink.MAX_DIMENSION);
-                    p.bytes(meta(in, format, width, height));
                     break;
                 case GuestLink.OP_HOOK:
                     format = GuestLink.FORMAT_PNG;
@@ -485,16 +432,6 @@ public final class GuestLinkFuzz {
         return p[15] >= 1 && p[15] <= p[16] && p[16] <= 65536;
     }
 
-    static boolean ascii(String s, int max, String extra, boolean letters) {
-        if (s == null || s.length() >= max) return false;
-        for (char ch : s.toCharArray()) {
-            boolean ok = letters ? (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-                    || extra.indexOf(ch) >= 0 : extra.isEmpty() ? ch >= 0x20 && ch <= 0x7e : extra.indexOf(ch) >= 0;
-            if (!ok) return false;
-        }
-        return true;
-    }
-
     /** The largest payload vm/proto.h allows for this op's checked header. */
     static long maxPayload(Call c, byte[] h) {
         long w = le32(h, 12) & 0xffffffffL, hh = le32(h, 16) & 0xffffffffL;
@@ -503,8 +440,6 @@ public final class GuestLinkFuzz {
                 return 2 * w * hh * 4 + GuestLink.GAIN_BLOCK_BYTES;
             case GuestLink.OP_FRAMES:
                 return GuestLink.MAX_FRAMES_BYTES;
-            case GuestLink.OP_METADATA:
-                return GuestLink.META_BYTES;
             case GuestLink.OP_REGION:
             case GuestLink.OP_HOOK:
                 return w * hh * 4;
@@ -548,7 +483,7 @@ public final class GuestLinkFuzz {
                 || st == GuestLink.BUSY || st == GuestLink.BIG_LANE, "status " + st);
         check(a.reserved == 0 || (budget != null && a.pixels != null), "budget held without pixels");
         if (st != GuestLink.OK) {
-            check(a.pixels == null && a.meta == null && a.gainPixels == null && a.durations == null, "values on " + st);
+            check(a.pixels == null && a.gainPixels == null && a.durations == null, "values on " + st);
             check(a.format == 0 && a.width == 0 && a.height == 0, "a failure with a size");
             check(!a.noBudget || st == GuestLink.INTERNAL, "no budget as " + st);
             return;
@@ -567,32 +502,6 @@ public final class GuestLinkFuzz {
                         || a.format == GuestLink.FORMAT_AVIF), "animated " + a.format);
                 check(a.colorSpace == GuestLink.COLOR_SRGB, "probe colour space");
                 break;
-            case GuestLink.OP_METADATA: {
-                GuestLink.Meta m = a.meta;
-                check(m != null && anyFormat && a.width >= 1 && a.height >= 1 && a.width <= 65535 && a.height <= 65535,
-                        "metadata");
-                check(m.format == a.format && m.width == a.width && m.height == a.height, "record size");
-                check(m.orientation == -1 || m.orientation == 0 || m.orientation == 90 || m.orientation == 180
-                        || m.orientation == 270, "orientation " + m.orientation);
-                check(m.dateTakenMillis == -1 ? !m.offsetKnown : m.dateTakenMillis >= -2208988800000L - 86400000L
-                        && m.dateTakenMillis <= 253402300799999L + 86400000L, "date " + m.dateTakenMillis);
-                boolean noLat = Double.isNaN(m.latitude), noLon = Double.isNaN(m.longitude);
-                check(noLat == noLon && (noLat || Math.abs(m.latitude) <= 90 && Math.abs(m.longitude) <= 180), "position");
-                check(ascii(m.description, 256, "", false), "description");
-                for (String n : new String[] {m.exposureTime, m.fNumber, m.iso, m.sceneCaptureType}) {
-                    check(ascii(n, 32, "0123456789./ ", false), "number " + n);
-                }
-                for (String n : new String[] {m.documentId, m.instanceId, m.originalDocumentId}) {
-                    check(ascii(n, 128, ":.-_", true), "identifier " + n);
-                }
-                int sf = m.specialFormat;
-                check(sf == 0 || sf == 1 && a.format == GuestLink.FORMAT_GIF || sf == 3 && a.format == GuestLink.FORMAT_WEBP
-                        || sf == 2 && (a.format == GuestLink.FORMAT_JPEG || a.format == GuestLink.FORMAT_PNG
-                        || a.format == GuestLink.FORMAT_WEBP || a.format == GuestLink.FORMAT_HEIF
-                        || a.format == GuestLink.FORMAT_AVIF), "special format " + sf);
-                check(a.colorSpace == GuestLink.COLOR_SRGB, "metadata colour space");
-                break;
-            }
             case GuestLink.OP_FRAMES: {
                 check(a.format == GuestLink.FORMAT_GIF || a.format == GuestLink.FORMAT_WEBP, "frames format");
                 check(a.width >= 1 && a.height >= 1 && a.width <= c.arg0 && a.height <= c.arg1, "frames size");
@@ -655,8 +564,6 @@ public final class GuestLinkFuzz {
                 return link.probe(c.file, c.file.length, t);
             case GuestLink.OP_THUMBNAIL:
                 return link.thumbnail(c.file, c.file.length, c.arg0, c.arg1, t);
-            case GuestLink.OP_METADATA:
-                return link.metadata(c.file, c.file.length, t);
             case GuestLink.OP_HOOK:
                 return link.hook(c.arg0, t);
             case GuestLink.OP_FRAMES:

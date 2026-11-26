@@ -28,7 +28,8 @@ import java.util.Map;
  * The decode service's core: the queue, the cache, the VM and its restarts, and one memory budget for everything the
  * service holds for callers (their files while read and queued, pixels while received, decoded thumbnails until
  * fetched). Every way to fail ends in an answer the caller treats as fail closed: {@link #UNAVAILABLE} (ask again
- * later) or a VM status. Nothing here ever parses a file: the bytes go to the VM as they are.
+ * later), {@link #NO_ROOM} (ask again shortly) or a VM status. Nothing here ever parses a file: the bytes go to the VM
+ * as they are.
  *
  * <p>Fairness comes before memory: each lane (the package that supplied the bytes) may have at most
  * {@link #MAX_ACTIVE_PER_LANE} requests in the service and a share of the budget ({@link #MAX_LANE_BYTES}, and never
@@ -149,6 +150,17 @@ final class Decoder implements GuestLink.Budget {
 
     /** Not a VM status: the VM could not answer in time, try again later. */
     static final int UNAVAILABLE = -1;
+    /** Not a VM status: the budget had no room for this request now (see reserve), try again shortly. */
+    static final int NO_ROOM = -2;
+
+    // What a refused reserve was for: a caller's file as it is read, the VM's reply, or a decoded image kept for its
+    // caller (a handle). Refusals are counted per kind since the service started (HealthProvider).
+    static final int FOR_INPUT = 0;
+    static final int FOR_REPLY = 1;
+    static final int FOR_HANDLE = 2;
+    private static final String[] KINDS = {"input", "reply", "handle"};
+    // At most one log line about refusals this often, on every build. It counts the refusals left out of the log.
+    static final long REFUSAL_LOG_MILLIS = 10000;
 
     // Starting the VM and connecting: its own deadline.
     static final long LINK_BUDGET_MILLIS = 30000;
@@ -230,6 +242,9 @@ final class Decoder implements GuestLink.Budget {
     private final Object mLock = new Object();
     private long mHeld;
     private final Map<String, Long> mLaneHeld = new HashMap<>();
+    private final int[] mRefusals = new int[KINDS.length]; // guarded by mLock
+    private long mRefusalLoggedAt = Long.MIN_VALUE; // guarded by mLock
+    private int mRefusalsUnlogged; // guarded by mLock
     private final Map<String, Integer> mActive = new HashMap<>();
     private final Map<String, Integer> mStuck = new HashMap<>();
     private int mStuckTotal;
@@ -352,18 +367,56 @@ final class Decoder implements GuestLink.Budget {
         }
     }
 
+    /** GuestLink takes the memory for a reply's pixels. */
     @Override
     public boolean reserve(String lane, long n) {
+        return reserve(lane, n, FOR_REPLY);
+    }
+
+    /** Takes n bytes for lane, or refuses: the refusal is counted for kind (FOR_*) and logged. */
+    boolean reserve(String lane, long n, int kind) {
+        long laneHeld;
+        long held;
         synchronized (mLock) {
-            long laneHeld = mLaneHeld.getOrDefault(lane, 0L);
+            laneHeld = mLaneHeld.getOrDefault(lane, 0L);
             long others = mHeld - laneHeld;
-            if (n < 0 || mHeld + n > MAX_HELD_BYTES || laneHeld + n > MAX_LANE_BYTES
-                    || (laneHeld + n) * 2 > MAX_HELD_BYTES - others) {
-                return false;
+            if (n >= 0 && mHeld + n <= MAX_HELD_BYTES && laneHeld + n <= MAX_LANE_BYTES
+                    && (laneHeld + n) * 2 <= MAX_HELD_BYTES - others) {
+                mHeld += n;
+                mLaneHeld.put(lane, laneHeld + n);
+                return true;
             }
-            mHeld += n;
-            mLaneHeld.put(lane, laneHeld + n);
-            return true;
+            held = mHeld;
+        }
+        refused(kind, lane, n, "the lane holds " + laneHeld + ", all lanes " + held + " of " + MAX_HELD_BYTES);
+        return false;
+    }
+
+    /**
+     * A request of lane gets NO_ROOM: counted for kind, and logged at most once per REFUSAL_LOG_MILLIS. The line
+     * names the lane (owner user and package), the bytes asked and why, nothing of the file.
+     */
+    void refused(int kind, String lane, long asked, String why) {
+        int unlogged;
+        synchronized (mLock) {
+            mRefusals[kind]++;
+            long now = mClock.now();
+            if (mRefusalLoggedAt != Long.MIN_VALUE && now - mRefusalLoggedAt < REFUSAL_LOG_MILLIS) {
+                mRefusalsUnlogged++;
+                return;
+            }
+            mRefusalLoggedAt = now;
+            unlogged = mRefusalsUnlogged;
+            mRefusalsUnlogged = 0;
+        }
+        Log.w(TAG, "no room for the " + KINDS[kind] + " of lane " + lane + ": " + asked + " bytes asked, " + why
+                + (unlogged > 0 ? ", " + unlogged + " more refused since the last line" : ""));
+    }
+
+    /** Refusals since this decoder began, per kind: [FOR_INPUT], [FOR_REPLY], [FOR_HANDLE]. */
+    int[] refusals() {
+        synchronized (mLock) {
+            return mRefusals.clone();
         }
     }
 
@@ -500,9 +553,9 @@ final class Decoder implements GuestLink.Budget {
     }
 
     /**
-     * Runs the request and returns it with its status: a VM status for a clean answer, or UNAVAILABLE. Blocks the
-     * calling thread until done or until the request's deadline. The request's reserved budget is given back here or
-     * by the worker thread, exactly once.
+     * Runs the request and returns it with its status: a VM status for a clean answer, UNAVAILABLE or NO_ROOM.
+     * Blocks the calling thread until done or until the request's deadline. The request's reserved budget is given
+     * back here or by the worker thread, exactly once.
      */
     Request run(Request r) {
         if (r.user == NO_USER || r.user < ANY_USER) {
@@ -779,10 +832,10 @@ final class Decoder implements GuestLink.Budget {
                     return;
                 }
                 if (a.status == GuestLink.INTERNAL || a.status == GuestLink.BUSY) {
-                    // A worker died: no verdict on the file, not cached, counted towards a strike. The service had no
-                    // memory for the pixels, or the VM stopped the worker for a reason outside the file (BUSY): just
-                    // try later, no strike.
-                    r.status = UNAVAILABLE;
+                    // A worker died: no verdict on the file, not cached, counted towards a strike. The VM stopped the
+                    // worker for a reason outside the file (BUSY): just try later, no strike. The service had no
+                    // memory for the pixels: try again shortly, no strike.
+                    r.status = a.noBudget ? NO_ROOM : UNAVAILABLE;
                     r.died = a.status == GuestLink.INTERNAL && !a.noBudget;
                     return;
                 }
@@ -1338,8 +1391,6 @@ final class Decoder implements GuestLink.Budget {
             case GuestLink.OP_THUMBNAIL:
                 return r.source != null ? link.call(r.op, r.a, r.b, r.source, budget)
                                         : link.thumbnail(r.file, r.len, r.a, r.b, budget);
-            case GuestLink.OP_METADATA:
-                return r.source != null ? link.call(r.op, 0, 0, r.source, budget) : link.metadata(r.file, r.len, budget);
             case GuestLink.OP_FRAMES: return link.frames(r.file, r.len, r.a, r.b, budget);
             case GuestLink.OP_REGION:
                 return r.source != null ? link.region(r.source, r.a, r.b, r.c, r.d, r.e, budget)

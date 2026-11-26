@@ -21,7 +21,6 @@ import de.diamaneos.sanitizer.decode.AppImagesRequest;
 import de.diamaneos.sanitizer.decode.DecodeRequest;
 import de.diamaneos.sanitizer.decode.Frames;
 import de.diamaneos.sanitizer.decode.ImageInfo;
-import de.diamaneos.sanitizer.decode.MetadataRecord;
 import de.diamaneos.sanitizer.decode.Thumbnail;
 
 /**
@@ -29,8 +28,9 @@ import de.diamaneos.sanitizer.decode.Thumbnail;
  * privileged, allowlisted) and the service also checks the calling package against its own list.
  *
  * Fail closed: STATUS_UNAVAILABLE means the VM could not do the work in time (not running, refused, restarting, queue
- * full). The caller shows a placeholder or stores no value and asks again later. It never decodes the file itself.
- * There is no switch that turns this off.
+ * full). STATUS_NO_ROOM means the service had no memory for this request while other large images held it. Either
+ * way the caller shows a placeholder or stores no value and asks again: later, or shortly after STATUS_NO_ROOM. It
+ * never decodes the file itself. There is no switch that turns this off.
  */
 interface IDecodeService {
     const int STATUS_OK = 0;
@@ -40,6 +40,11 @@ interface IDecodeService {
     const int STATUS_UNSUPPORTED = 2;
     /** Broken or hostile file, or a limit was hit. Treat as undecodable, do not retry. */
     const int STATUS_INVALID = 3;
+    /**
+     * No memory for this request now: other large images hold the service's budget. The VM works and nothing is known
+     * about the file. Ask again shortly, never decode in the caller.
+     */
+    const int STATUS_NO_ROOM = 4;
 
     const int PRIORITY_USER_WAITING = 0;
     const int PRIORITY_BACKGROUND = 1;
@@ -61,7 +66,7 @@ interface IDecodeService {
     const int COLOR_SPACE_DISPLAY_P3 = 1;
 
     /**
-     * Thumbnails and metadata: a longer input is refused (STATUS_INVALID). A regular file the service can read without
+     * Thumbnails: a longer input is refused (STATUS_INVALID). A regular file the service can read without
      * stalling (not on FUSE) longer than MAX_BUFFERED_BYTES is streamed to the VM, never held whole, and is decoded
      * when it is a JPEG or PNG. Any other format above MAX_BUFFERED_BYTES is refused.
      */
@@ -73,9 +78,6 @@ interface IDecodeService {
     const int MAX_DIMENSION = 65535;
     const int MAX_PIXELS = 8388608;
     const int MAX_STRIPE_BYTES = 262144;
-    const int MAX_TEXT_CHARS = 256;
-    const int MAX_NUMBER_CHARS = 32;
-    const int MAX_ID_CHARS = 128;
     const int HANDLE_TIMEOUT_MILLIS = 30000;
 
     /** Frames: at most this many frames, each at most this long, all pixels together at most this many bytes. */
@@ -112,9 +114,6 @@ interface IDecodeService {
 
     /** Frees a thumbnail's or frames' pixels in the service. */
     void release(long handle);
-
-    /** The fixed metadata record for an image. */
-    MetadataRecord readMetadata(in DecodeRequest request);
 
     /**
      * An animation (GIF or WebP), every frame fitting maxWidth x maxHeight with its aspect ratio kept, scaled down

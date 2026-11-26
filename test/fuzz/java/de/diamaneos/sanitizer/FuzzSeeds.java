@@ -17,9 +17,6 @@
 package de.diamaneos.sanitizer;
 
 import java.io.ByteArrayOutputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -102,32 +99,10 @@ public final class FuzzSeeds {
         return p;
     }
 
-    static byte[] meta(int format, int w, int h) {
-        ByteBuffer m = ByteBuffer.allocate(GuestLink.META_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        m.putInt(GuestLink.META_MAGIC).putInt(1).putInt(15).putInt(format).putInt(w).putInt(h).putInt(90).putInt(2);
-        m.putLong(1_700_000_000_000L).putInt(525_200_000).putInt(134_050_000);
-        put(m, "Harbour at dusk", GuestLink.TEXT_CHARS);
-        put(m, "1/250", GuestLink.NUMBER_CHARS);
-        put(m, "28/10", GuestLink.NUMBER_CHARS);
-        put(m, "100", GuestLink.NUMBER_CHARS);
-        put(m, "0", GuestLink.NUMBER_CHARS);
-        put(m, "xmp.did:0a1b2c", GuestLink.ID_CHARS);
-        put(m, "xmp.iid:3d4e5f", GuestLink.ID_CHARS);
-        put(m, "", GuestLink.ID_CHARS);
-        return m.array();
-    }
-
-    static void put(ByteBuffer m, String s, int cap) {
-        byte[] f = new byte[cap];
-        byte[] b = s.getBytes(StandardCharsets.US_ASCII);
-        System.arraycopy(b, 0, f, 0, b.length);
-        m.put(f);
-    }
-
     static final float[] GAIN = {1, 1, 1, 4, 4, 4, 1, 1, 1, 0.015625f, 0.015625f, 0.015625f, 0.015625f, 0.015625f,
             0.015625f, 1, 4};
 
-    /** Raw mode, all bytes at once, the budget granting everything, `calls` calls; the plan bytes follow. */
+    /** Raw mode, all bytes at once, the budget granting everything, `calls` calls, then the plan bytes. */
     static B raw(int calls) {
         return new B().u8(1 | 1 << 3 | (calls - 1) << 6).u16(0xffff);
     }
@@ -139,7 +114,7 @@ public final class FuzzSeeds {
 
     public static List<Seed> guestLink() {
         List<Seed> v = new ArrayList<>();
-        int ping = 0, probe = 1, thumb = 2, metadata = 3, hook = 4, frames = 5, region = 6;
+        int ping = 0, probe = 1, thumb = 2, hook = 3, frames = 4, region = 5;
         v.add(new Seed("guestlink", "seed-ping", box(raw(1), ping, 1, 1)
                 .bytes(reply(0, 0, 0, 0, 8, new byte[0], 0, 0)).get(), 1));
         v.add(new Seed("guestlink", "seed-probe-gif", box(raw(1), probe, 1, 1)
@@ -158,12 +133,9 @@ public final class FuzzSeeds {
         for (int i = 0; i < 3; i++) fr.i32(100 * (i + 1)).bytes(pixels(8 * 8, 60 * i + 10));
         v.add(new Seed("guestlink", "seed-frames", box(raw(1), frames, 16, 16)
                 .bytes(reply(0, GuestLink.FORMAT_GIF, 8, 8, 3, fr.get(), 0, 0)).get(), 1));
-        v.add(new Seed("guestlink", "seed-metadata", box(raw(1), metadata, 1, 1)
-                .bytes(reply(0, GuestLink.FORMAT_JPEG, 4000, 3000, 0, meta(GuestLink.FORMAT_JPEG, 4000, 3000), 0, 0))
-                .get(), 1));
         v.add(new Seed("guestlink", "seed-hook", raw(1).u8(hook).u8(3)
                 .bytes(reply(0, GuestLink.FORMAT_PNG, 2, 1, 0, pixels(2, 255), 0, 0)).get(), 1));
-        v.add(new Seed("guestlink", "seed-failures", box(box(box(raw(3), probe, 1, 1), thumb, 64, 64), metadata, 1, 1)
+        v.add(new Seed("guestlink", "seed-failures", box(box(box(raw(3), probe, 1, 1), thumb, 64, 64), probe, 1, 1)
                 .bytes(reply(GuestLink.INVALID, 0, 0, 0, 0, new byte[0], 0, GuestLink.INVALID))
                 .bytes(reply(GuestLink.BIG_LANE, 0, 0, 0, 0, new byte[0], 0, GuestLink.BIG_LANE))
                 .bytes(reply(GuestLink.BUSY, 0, 0, 0, 0, new byte[0], 0, GuestLink.BUSY)).get(), 0));
@@ -179,24 +151,17 @@ public final class FuzzSeeds {
         byte[] big = new byte[3 * 4 * 4 * 4 + GuestLink.GAIN_BLOCK_BYTES];
         v.add(new Seed("guestlink", "finding-skipped-gain-payload", box(new B().u8(1 | 2 << 3).u16(0), thumb, 8, 8)
                 .bytes(reply(0, GuestLink.FORMAT_JPEG, 4, 4, 0, big, 0, 0)).get(), 0));
-        // A session: probe, thumbnail and metadata on one link.
-        v.add(new Seed("guestlink", "seed-session", box(box(box(raw(3), probe, 1, 1), thumb, 64, 64), metadata, 1, 1)
+        // A session: probe and thumbnail on one link.
+        v.add(new Seed("guestlink", "seed-session", box(box(raw(2), probe, 1, 1), thumb, 64, 64)
                 .bytes(reply(0, GuestLink.FORMAT_HEIF, 4032, 3024, 0, new byte[0], 0, 0))
                 .bytes(reply(0, GuestLink.FORMAT_HEIF, 64, 48, 0, pixels(64 * 48, 255), 1, 0))
-                .bytes(reply(0, GuestLink.FORMAT_HEIF, 4032, 3024, 0, meta(GuestLink.FORMAT_HEIF, 4032, 3024), 0, 0))
-                .get(), 3));
+                .get(), 2));
         return v;
     }
 
     static B floats(B b, float[] f) {
         b.u8(f.length);
         for (float x : f) b.f32(x);
-        return b;
-    }
-
-    static B str(B b, String s) {
-        b.u8(s.length());
-        for (char c : s.toCharArray()) b.u8(200).u16(c);
         return b;
     }
 
@@ -212,18 +177,12 @@ public final class FuzzSeeds {
         f.i32(0).i32(64).i64(5).i32(100).i32(100);
         for (int i = 0; i < 60; i++) f.u8(0);
         v.add(new Seed("decodechecks", "seed-frames", f.get(), 1));
-        B m = new B().u8(3).i32(0).i32(1).i32(4000).i32(3000).i32(90).u8(128).u8(2).u8(1).u8(128).u8(1).u8(128).u8(2);
-        str(m, "Harbour at dusk 日本 😀");
-        str(m, "1/250");
-        str(m, "28/10");
-        str(m, "100");
-        str(m, "0");
-        str(m, "xmp.did:0a1b");
-        str(m, "xmp.iid:2c3d");
-        str(m, "");
-        m.i32(2).u8(0);
-        v.add(new Seed("decodechecks", "seed-metadata", m.get(), 1));
         v.add(new Seed("decodechecks", "seed-gain-params", floats(new B().u8(4), GAIN).get(), 1));
+        // "No room now" is an answer of its own for every kind, and the next status is none.
+        v.add(new Seed("decodechecks", "seed-no-room-info", new B().u8(0).i32(4).get(), 1));
+        v.add(new Seed("decodechecks", "seed-no-room-thumbnail", new B().u8(1).i32(4).get(), 1));
+        v.add(new Seed("decodechecks", "seed-no-room-frames", new B().u8(2).i32(4).get(), 1));
+        v.add(new Seed("decodechecks", "seed-status-after-no-room", new B().u8(1).i32(5).get(), 0));
         return v;
     }
 

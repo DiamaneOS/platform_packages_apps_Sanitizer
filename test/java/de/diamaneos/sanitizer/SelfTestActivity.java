@@ -49,7 +49,6 @@ import de.diamaneos.sanitizer.decode.DecodeRequest;
 import de.diamaneos.sanitizer.decode.Frames;
 import de.diamaneos.sanitizer.decode.IDecodeService;
 import de.diamaneos.sanitizer.decode.ImageInfo;
-import de.diamaneos.sanitizer.decode.MetadataRecord;
 import de.diamaneos.sanitizer.decode.Thumbnail;
 
 /**
@@ -151,15 +150,6 @@ public class SelfTestActivity extends Activity {
         return b.array();
     }
 
-    private static byte[] meta(java.util.function.Consumer<ByteBuffer> edit) {
-        ByteBuffer b = ByteBuffer.allocate(GuestLink.META_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        b.putInt(GuestLink.META_MAGIC).putInt(1).putInt(GuestLink.HAS_ORIENTATION).putInt(GuestLink.FORMAT_JPEG)
-                .putInt(4).putInt(3).putInt(90).putInt(0).putLong(-1).putInt(0).putInt(0);
-        b.put("A camera".getBytes());
-        if (edit != null) edit.accept(b);
-        return b.array();
-    }
-
     /** Runs one call against a scripted VM. Returns the answer, or the exception it threw. */
     private Object stub(Script script, int op, long deadlineMillis) throws Exception {
         FileDescriptor ours = new FileDescriptor(), theirs = new FileDescriptor();
@@ -186,7 +176,6 @@ public class SelfTestActivity extends Activity {
         try {
             switch (op) {
                 case GuestLink.OP_THUMBNAIL: return link.thumbnail(file, file.length, 2, 1, deadline); // a 2x1 box
-                case GuestLink.OP_METADATA: return link.metadata(file, file.length, deadline);
                 default: return link.probe(file, file.length, deadline);
             }
         } catch (IOException e) {
@@ -218,13 +207,6 @@ public class SelfTestActivity extends Activity {
             pass("stub control thumbnail", "");
         } else {
             fail("stub control thumbnail", String.valueOf(ok));
-        }
-        Object okm = stub(fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024), meta(null), end(E, 0))),
-                GuestLink.OP_METADATA, 2000);
-        if (okm instanceof GuestLink.Answer && "A camera".equals(((GuestLink.Answer) okm).meta.description)) {
-            pass("stub control metadata", "");
-        } else {
-            fail("stub control metadata", String.valueOf(okm));
         }
 
         expectRefused("wrong magic", fd -> writeAll(fd, cat(reply(0x41414141, 0, 1, 2, 1, 0, 8), px, end(E, 0))),
@@ -264,23 +246,6 @@ public class SelfTestActivity extends Activity {
         // The contract's formats are 1 to 10 (ICO is 9, WBMP 10): 0 and 11 are not formats.
         expectRefused("format 0", fd -> writeAll(fd, cat(reply(R, 0, 0, 5, 5, 0, 0), end(E, 0))), GuestLink.OP_PROBE);
         expectRefused("format 11", fd -> writeAll(fd, cat(reply(R, 0, 11, 5, 5, 0, 0), end(E, 0))), GuestLink.OP_PROBE);
-        expectRefused("meta control char", fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> b.put(48, (byte) 0x1b)), end(E, 0))), GuestLink.OP_METADATA);
-        expectRefused("meta unterminated id", fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> {
-                    for (int i = 0; i < 128; i++) b.put(432 + i, (byte) 'a');
-                }), end(E, 0))), GuestLink.OP_METADATA);
-        expectRefused("meta bidi id byte", fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> b.put(432, (byte) 0xe2)), end(E, 0))), GuestLink.OP_METADATA);
-        expectRefused("meta unknown flag", fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> b.putInt(8, 1 << 9)), end(E, 0))), GuestLink.OP_METADATA);
-        expectRefused("meta latitude", fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> b.putInt(8, GuestLink.HAS_ORIENTATION | GuestLink.HAS_GPS).putInt(40, 950000000)),
-                end(E, 0))), GuestLink.OP_METADATA);
-        expectRefused("meta size mismatch", fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> b.putInt(16, 5)), end(E, 0))), GuestLink.OP_METADATA);
-        expectRefused("meta reserved bytes", fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> b.put(1023, (byte) 1)), end(E, 0))), GuestLink.OP_METADATA);
 
         // A worker that failed after its header: zeros for the promised length, then INVALID. A clean verdict.
         Object late = stub(fd -> writeAll(fd, cat(reply(R, 0, 1, 2, 1, 0, 8), new byte[8], end(E, 3))),
@@ -317,19 +282,6 @@ public class SelfTestActivity extends Activity {
                 end(E, 0))), GuestLink.OP_THUMBNAIL);
         expectRefused("animated JPEG", fd -> writeAll(fd, cat(reply(R, 0, 1, 5, 5, 1, 0), end(E, 0))),
                 GuestLink.OP_PROBE);
-        // A date in the future is accepted on the link (the service drops the date, DecodeChecks.dropFutureDate).
-        Object future = stub(fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> b.putInt(8, GuestLink.HAS_ORIENTATION | GuestLink.HAS_DATE)
-                        .putLong(32, System.currentTimeMillis() + 3L * 86400000L)), end(E, 0))),
-                GuestLink.OP_METADATA, 2000);
-        if (future instanceof GuestLink.Answer && ((GuestLink.Answer) future).meta != null) {
-            pass("stub date in the future accepted", "");
-        } else {
-            fail("stub date in the future accepted", String.valueOf(future));
-        }
-        expectRefused("line separator in text", fd -> writeAll(fd, cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(b -> b.put(48, (byte) 0xe2).put(49, (byte) 0x80).put(50, (byte) 0xa8)), end(E, 0))),
-                GuestLink.OP_METADATA);
 
         // Random replies: every one must be refused or fully checked, never crash, never pass the deadline.
         Random rnd = new Random(20261117);
@@ -339,9 +291,8 @@ public class SelfTestActivity extends Activity {
             byte[] junk = new byte[rnd.nextInt(2100)];
             rnd.nextBytes(junk);
             if (rnd.nextBoolean() && junk.length >= 32) System.arraycopy(reply(R, 0, 1, 2, 1, 0, 8), 0, junk, 0, 28);
-            int op = rnd.nextInt(3) == 0 ? GuestLink.OP_METADATA : GuestLink.OP_THUMBNAIL;
             long t0 = SystemClock.uptimeMillis();
-            Object r = stub(fd -> writeAll(fd, junk), op, 1500);
+            Object r = stub(fd -> writeAll(fd, junk), GuestLink.OP_THUMBNAIL, 1500);
             worst = Math.max(worst, SystemClock.uptimeMillis() - t0);
             if (r instanceof GuestLink.ProtocolException) {
                 refused++;
@@ -448,22 +399,12 @@ public class SelfTestActivity extends Activity {
                             + ", " + ms + " ms, " + bytes.length + " bytes";
                     if (r.status == GuestLink.OK) pass(what, detail); else fail(what, detail);
                 }
-                long s0 = SystemClock.uptimeMillis();
-                Decoder.Request m = call(d, GuestLink.OP_METADATA, 0, 0, bytes, 20000);
-                long ms = SystemClock.uptimeMillis() - s0;
-                if (m.status == GuestLink.OK && m.answer.meta != null) {
-                    GuestLink.Meta v = m.answer.meta;
-                    pass("vm " + mib + " MiB meta " + f.getName(), v.width + "x" + v.height + " orient "
-                            + v.orientation + " date " + v.dateTakenMillis + " exp '" + v.exposureTime + "' iso '"
-                            + v.iso + "' doc '" + v.documentId + "', " + ms + " ms");
-                } else {
-                    fail("vm " + mib + " MiB meta " + f.getName(), "status " + m.status + ", " + ms + " ms");
-                }
                 // The cache: the same file again costs no VM time.
+                Decoder.Request first = call(d, GuestLink.OP_PROBE, 0, 0, bytes, 20000);
                 long c0 = SystemClock.uptimeMillis();
-                Decoder.Request again = call(d, GuestLink.OP_METADATA, 0, 0, bytes, 20000);
+                Decoder.Request again = call(d, GuestLink.OP_PROBE, 0, 0, bytes, 20000);
                 long cms = SystemClock.uptimeMillis() - c0;
-                if (again.status == m.status && cms < 200) {
+                if (again.status == first.status && cms < 200) {
                     pass("vm " + mib + " MiB cache " + f.getName(), cms + " ms");
                 } else {
                     fail("vm " + mib + " MiB cache " + f.getName(), cms + " ms");
@@ -557,16 +498,6 @@ public class SelfTestActivity extends Activity {
         // A small output: one stripe that holds the whole height.
         Thumbnail small = s.decodeThumbnail(request(photo), 64, 64);
         checkThumbnail(s, "binder small thumbnail", small, 64, 48, 0);
-        MetadataRecord m = s.readMetadata(request(new File(images, "exif-seed.jpg")));
-        if (m.status == IDecodeService.STATUS_OK && m.orientation == 90 && m.offsetKnown
-                && "1/120".equals(m.exposureTime) && "xmp.did:1234-abcd".equals(m.documentId)
-                && Math.abs(m.latitude - 52.52009) < 0.001) {
-            pass("binder metadata", "date " + m.dateTakenMillis + " lat " + m.latitude + " special "
-                    + m.specialFormat);
-        } else {
-            fail("binder metadata", "status " + m.status + " orientation " + m.orientation + " exposure '"
-                    + m.exposureTime + "' doc '" + m.documentId + "'");
-        }
         colourCheck(s, new File(images, "p3-chart.jpg"));
         framesCheck(s, new File(images, "anim.gif"));
         gainmapCheck(s, new File(images, "ultrahdr.jpg"));
@@ -800,31 +731,30 @@ public class SelfTestActivity extends Activity {
     }
 
     private void leakChecks(Decoder d, File images) throws Exception {
-        // Another request's metadata must not reach the next worker: a worker scans its own memory for it.
+        // Another request's metadata (its EXIF text, read for the thumbnail) must not reach the next worker: a worker
+        // scans its own memory for it.
         byte[] seed = read(new File(images, "exif-seed.jpg"));
         String marker = "LK" + Long.toHexString(System.nanoTime() & 0xffffffffffL);
         marker = (marker + "0000000000").substring(0, 12); // the length of "Holiday shot"
-        // Above the small lane's limit, so the metadata is read in the big lane, where the scan runs too (hooks always
+        // Above the small lane's limit, so the thumbnail is made in the big lane, where the scan runs too (hooks always
         // go there): the next worker of the same lane looks for it.
         byte[] withMarker = java.util.Arrays.copyOf(replace(seed, "Holiday shot".getBytes(), marker.getBytes()),
                 GuestLink.SMALL_INPUT_BYTES + 4096);
-        Decoder.Request meta = call(d, GuestLink.OP_METADATA, 0, 0, withMarker, 20000);
+        Decoder.Request thumb = call(d, GuestLink.OP_THUMBNAIL, 64, 64, withMarker, 20000);
         Decoder.Request scan = hookCall(d, 6, marker.getBytes());
         // The control: a text of the VM program itself, so in every worker's memory on any build. The reply magic is
         // no control: the phone VM's workers did not hold it before their reply, the build machine's did.
         Decoder.Request control = hookCall(d, 6, "/proc/self/maps".getBytes());
-        boolean ok = meta.status == GuestLink.OK && meta.answer != null && meta.answer.meta != null
-                && marker.equals(meta.answer.meta.description) && scan.status == GuestLink.OK
-                && scan.answer.pixels[0] == 0 && control.status == GuestLink.OK && control.answer.pixels[0] == 1;
+        boolean ok = thumb.status == GuestLink.OK && scan.status == GuestLink.OK && scan.answer.pixels[0] == 0
+                && control.status == GuestLink.OK && control.answer.pixels[0] == 1;
         if (ok) {
             pass("no leak between requests", "marker not found in the next worker (" + (scan.answer.pixels[1] & 0xff)
                     + " regions scanned), the control found");
         } else {
             // found: 0 none, 1 the marker reached the next worker, 2 the scan could not run (detail and stage say why:
             // stage 2 no bytes sent, 4 maps not opened, 5 maps not read, detail the errno).
-            fail("no leak between requests", "meta " + meta.status + " marker sent "
-                    + (meta.answer != null && meta.answer.meta != null && marker.equals(meta.answer.meta.description))
-                    + ", scan " + scan.status + scanned(scan) + ", control " + control.status + scanned(control));
+            fail("no leak between requests", "thumbnail " + thumb.status + ", scan " + scan.status + scanned(scan)
+                    + ", control " + control.status + scanned(control));
         }
     }
 

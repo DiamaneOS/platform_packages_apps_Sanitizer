@@ -24,7 +24,7 @@ package de.diamaneos.sanitizer.decode;
  *
  * <p>Whatever DecodeChecks accepts must meet the contract (IDecodeService and its parcelables), checked here on its
  * own: statuses, formats, sizes within the box, pixel and byte caps, stripe sizes, gain map parameters, frame counts
- * and durations, and every metadata field, its text free of control, bidi and zero-width characters.
+ * and durations.
  */
 public final class DecodeChecksFuzz {
     public static final String[] COVERED = {"de.diamaneos.sanitizer.decode.DecodeChecks"};
@@ -37,9 +37,6 @@ public final class DecodeChecksFuzz {
     static byte[] le(int v) {
         return new byte[] {(byte) v, (byte) (v >>> 8), (byte) (v >>> 16), (byte) (v >>> 24)};
     }
-
-    static final long NOW = 1_763_600_000_000L;
-    static final long DAY = 86_400_000L;
 
     static final class In {
         final byte[] d;
@@ -65,27 +62,6 @@ public final class DecodeChecksFuzz {
             return Float.intBitsToFloat(i32());
         }
 
-        double f64() {
-            return Double.longBitsToDouble(i64());
-        }
-
-        static final char[] PALETTE = {'a', 'Z', '0', '9', ' ', '.', '/', ':', '-', '_', '~', '\0', '\n', '\t', 0x7f,
-            0x85, 0x9f, 0xa0, 0x61c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202e,
-            0x2060, 0x2066, 0x2069, 0xfeff, 0xd83d, 0xde00, 0xdc00, 0x65e5, 0xe9, 0xfffd, 0xfff9};
-
-        /** A string from the palette or raw UTF-16 units, or null. */
-        String str() {
-            int n = u8();
-            if (n == 255) return null;
-            if (n > 200) n = 200 + (n - 200) * 8;
-            StringBuilder s = new StringBuilder();
-            for (int i = 0; i < n; i++) {
-                int c = u8();
-                s.append(c < 200 ? PALETTE[c % PALETTE.length] : (char) (u8() | u8() << 8));
-            }
-            return s.toString();
-        }
-
         float[] floats() {
             int n = u8();
             if (n == 255) return null;
@@ -108,43 +84,12 @@ public final class DecodeChecksFuzz {
     }
 
     static boolean status(int s) {
-        return s >= IDecodeService.STATUS_OK && s <= IDecodeService.STATUS_INVALID;
+        return s >= IDecodeService.STATUS_OK && s <= IDecodeService.STATUS_NO_ROOM;
     }
 
     static boolean format(int f) {
         return f >= IDecodeService.FORMAT_JPEG && f <= IDecodeService.FORMAT_WBMP;
     }
-
-    /** No control, line separator, bidi or zero-width character, no unpaired surrogate, at most max units. */
-    static boolean cleanText(String s, int max) {
-        if (s == null || s.length() > max) return false;
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c < 0x20 || c >= 0x7f && c <= 0x9f || c == 0x2028 || c == 0x2029 || c == 0x061c || c == 0x200e
-                    || c == 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2066 && c <= 0x2069 || c == 0x180e
-                    || c >= 0x200b && c <= 0x200d || c == 0x2060 || c == 0xfeff) {
-                return false;
-            }
-            if (Character.isHighSurrogate(c)) {
-                if (i + 1 == s.length() || !Character.isLowSurrogate(s.charAt(i + 1))) return false;
-                i++;
-            } else if (Character.isLowSurrogate(c)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    static boolean charset(String s, int max, String allowed) {
-        if (s == null || s.length() > max) return false;
-        for (char c : s.toCharArray()) {
-            if (allowed.indexOf(c) < 0) return false;
-        }
-        return true;
-    }
-
-    static final String DIGITS = "0123456789";
-    static final String LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
     static void gainParams(float[] p) {
         check(p != null && p.length == IDecodeService.GAINMAP_PARAMS, "gain parameter count");
@@ -304,60 +249,6 @@ public final class DecodeChecksFuzz {
                 // MediaProvider reads them into one tall image: frameCount * height rows of width * 4 bytes.
                 stripes(in, f.width, f.frameCount * f.height, f.stripeRows, IDecodeService.MAX_FRAMES_BYTES, false,
                         null, f);
-                return true;
-            }
-            case 3: {
-                MetadataRecord m = new MetadataRecord();
-                m.status = in.i32();
-                m.format = in.i32();
-                m.width = in.i32();
-                m.height = in.i32();
-                m.orientation = in.i32();
-                m.dateTakenMillis = in.u8() < 128 ? in.i64() : new long[] {-1, 0, NOW, NOW + DAY, NOW + DAY + 1,
-                        -2208988800000L - DAY, 253402300799999L + DAY + 1}[in.u8() % 7];
-                m.offsetKnown = (in.u8() & 1) != 0;
-                m.latitude = in.u8() < 128 ? in.f64() : new double[] {Double.NaN, 90, -90, 90.0000001, 0}[in.u8() % 5];
-                m.longitude = in.u8() < 128 ? in.f64() : new double[] {Double.NaN, 180, -180, -180.1, 0}[in.u8() % 5];
-                m.description = in.str();
-                m.exposureTime = in.str();
-                m.fNumber = in.str();
-                m.iso = in.str();
-                m.sceneCaptureType = in.str();
-                m.documentId = in.str();
-                m.instanceId = in.str();
-                m.originalDocumentId = in.str();
-                m.specialFormat = in.i32();
-                long now = in.u8() < 200 ? NOW : in.i64();
-                DecodeChecks.dropFutureDate(m, now);
-                if (DecodeChecks.check(m, now) != null) return false;
-                check(status(m.status), "status " + m.status);
-                if (m.status != IDecodeService.STATUS_OK) return true;
-                check(format(m.format) && m.width >= 1 && m.height >= 1 && m.width <= 65535 && m.height <= 65535,
-                        "record size");
-                check(m.orientation == -1 || m.orientation == 0 || m.orientation == 90 || m.orientation == 180
-                        || m.orientation == 270, "orientation");
-                if (m.dateTakenMillis == -1) {
-                    check(!m.offsetKnown, "offset without a date");
-                } else {
-                    check(m.dateTakenMillis >= -2208988800000L - DAY && m.dateTakenMillis <= 253402300799999L + DAY,
-                            "date " + m.dateTakenMillis);
-                    check(now > Long.MAX_VALUE - DAY || m.dateTakenMillis <= now + DAY, "a date in the future kept");
-                }
-                boolean noLat = Double.isNaN(m.latitude), noLon = Double.isNaN(m.longitude);
-                check(noLat == noLon && (noLat || Math.abs(m.latitude) <= 90 && Math.abs(m.longitude) <= 180),
-                        "position");
-                check(cleanText(m.description, IDecodeService.MAX_TEXT_CHARS), "description");
-                for (String n : new String[] {m.exposureTime, m.fNumber, m.iso, m.sceneCaptureType}) {
-                    check(charset(n, IDecodeService.MAX_NUMBER_CHARS, DIGITS + "./ "), "number " + n);
-                }
-                for (String n : new String[] {m.documentId, m.instanceId, m.originalDocumentId}) {
-                    check(charset(n, IDecodeService.MAX_ID_CHARS, LETTERS + DIGITS + ":.-_"), "identifier " + n);
-                }
-                int sf = m.specialFormat, f = m.format;
-                check(sf == 0 || sf == 1 && f == IDecodeService.FORMAT_GIF || sf == 3 && f == IDecodeService.FORMAT_WEBP
-                        || sf == 2 && (f == IDecodeService.FORMAT_JPEG || f == IDecodeService.FORMAT_PNG
-                        || f == IDecodeService.FORMAT_WEBP || f == IDecodeService.FORMAT_HEIF
-                        || f == IDecodeService.FORMAT_AVIF), "special format " + sf);
                 return true;
             }
             default: {

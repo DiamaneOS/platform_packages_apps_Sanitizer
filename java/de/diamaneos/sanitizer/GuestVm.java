@@ -35,7 +35,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 
 /**
- * The decoder VM: a raw protected VM with our own kernel and a one-program initramfs (vm/decoder_vm.cpp), no
+ * The decoder VM: a raw protected VM with the DiamaneOS kernel and a one-program initramfs (vm/decoder_vm.cpp), no
  * Microdroid. It is started early, kept running, and started again with backoff when it stops or stops answering.
  *
  * <p>The kernel and initramfs ship in the virtualization APEX, where release signing signs them again with the key
@@ -67,8 +67,6 @@ final class GuestVm implements Decoder.Vm {
     // Counts starts. Each start's callbacks carry its number, so a late callback of an instance stopped earlier never
     // marks the current one stopped.
     private volatile int mGeneration;
-    private long mStartedAt;
-    private long mReadyAt;
 
     // The test app's VM (images from /data/local/tmp on a debuggable build). The product's takes system_file only.
     private final boolean mTest;
@@ -104,11 +102,6 @@ final class GuestVm implements Decoder.Vm {
         mInitrd = initrd;
     }
 
-    /** Milliseconds from run() to the first answer of the last start, -1 before. */
-    synchronized long lastStartMillis() {
-        return mReadyAt > 0 ? mReadyAt - mStartedAt : -1;
-    }
-
     @Override
     public synchronized boolean isRunning() {
         return mVm != null && !mStopped;
@@ -133,7 +126,6 @@ final class GuestVm implements Decoder.Vm {
                 ParcelFileDescriptor pfd = mVm.connectVsock(small ? GuestLink.SMALL_PORT : GuestLink.PORT);
                 GuestLink link = new GuestLink(FdChannel.nonBlocking(pfd));
                 link.ping(Math.min(deadline, SystemClock.uptimeMillis() + 2000));
-                if (mReadyAt == 0) mReadyAt = SystemClock.uptimeMillis();
                 mLinks[lane] = link;
                 return link;
             } catch (Exception e) {
@@ -209,8 +201,6 @@ final class GuestVm implements Decoder.Vm {
                     ended(generation);
                 }
             });
-            mStartedAt = SystemClock.uptimeMillis();
-            mReadyAt = 0;
             mStopped = false;
             vm.run();
             mVm = vm;
@@ -228,8 +218,9 @@ final class GuestVm implements Decoder.Vm {
         }
     }
 
-    // The hidden raw VM API by reflection. Our Virtualization makes the same calls directly in a twin compiled with
-    // the virt APEX (guest/decoder_vm/apitwin), so an upstream change breaks the build: keep the two in step.
+    // The hidden raw VM API by reflection. DiamaneOS's Virtualization makes the same calls directly in a twin
+    // compiled with the virt APEX (guest/decoder_vm/apitwin), so an upstream change breaks the build: keep the two in
+    // step.
     private VirtualMachineConfig rawConfig(File kernel, File initrd) throws ReflectiveOperationException {
         String p = "android.system.virtualmachine.VirtualMachineCustomImageConfig";
         Class<?> imageConfig = Class.forName(p);
@@ -248,18 +239,12 @@ final class GuestVm implements Decoder.Vm {
                 .newInstance("vm-instance", instance.getPath(), true, null);
         diskClass.getMethod("addPartition", partitionClass).invoke(disk, partition);
         builderClass.getMethod("addDisk", diskClass).invoke(b, disk);
-        // Two lanes need exactly two vCPUs: our Virtualization (vm-vcpus) lets a raw VM ask for a count, checked
-        // against the host's CPUs by the VM manager. Without it, one vCPU per host CPU (MATCH_HOST) below.
-        boolean counted = false;
+        // Two lanes need exactly two vCPUs, a count DiamaneOS's Virtualization lets a raw VM ask for and the VM manager
+        // checks against the host's CPUs.
         if (mLanes) {
-            try {
-                builderClass.getMethod("setCpuCount", int.class).invoke(b, LANE_VCPUS);
-                counted = true;
-            } catch (NoSuchMethodException e) {
-                Log.e(TAG, "no vCPU count in this VM framework (vm-vcpus missing), one vCPU per host CPU");
-            }
+            builderClass.getMethod("setCpuCount", int.class).invoke(b, LANE_VCPUS);
         }
-        mCpus = counted ? String.valueOf(LANE_VCPUS) : mLanes ? "one per host CPU (no count in the framework)" : "1";
+        mCpus = mLanes ? String.valueOf(LANE_VCPUS) : "1";
         Object image = builderClass.getMethod("build").invoke(b);
 
         VirtualMachineConfig.Builder vb = new VirtualMachineConfig.Builder(mContext);
@@ -269,8 +254,7 @@ final class GuestVm implements Decoder.Vm {
         return vb.setProtectedVm(true)
                 .setDebugLevel(VirtualMachineConfig.DEBUG_LEVEL_NONE)
                 .setMemoryBytes(mMemoryBytes)
-                .setCpuTopology(mLanes && !counted ? VirtualMachineConfig.CPU_TOPOLOGY_MATCH_HOST
-                                                   : VirtualMachineConfig.CPU_TOPOLOGY_ONE_CPU)
+                .setCpuTopology(VirtualMachineConfig.CPU_TOPOLOGY_ONE_CPU)
                 .build();
     }
 

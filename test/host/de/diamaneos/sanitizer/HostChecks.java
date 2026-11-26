@@ -150,7 +150,6 @@ public final class HostChecks {
                 switch (op) {
                     case GuestLink.OP_THUMBNAIL: result = link.thumbnail(file, file.length, maxW, maxH, deadline);
                         break;
-                    case GuestLink.OP_METADATA: result = link.metadata(file, file.length, deadline); break;
                     case GuestLink.OP_FRAMES: result = link.frames(file, file.length, maxW, maxH, deadline); break;
                     default: result = link.probe(file, file.length, deadline); break;
                 }
@@ -212,21 +211,6 @@ public final class HostChecks {
         return b.array();
     }
 
-    static byte[] meta(int flags, int w, int h, int orientation, long date, String description, String id) {
-        return meta(GuestLink.FORMAT_JPEG, 0, flags, w, h, orientation, date, description, id);
-    }
-
-    static byte[] meta(int format, int special, int flags, int w, int h, int orientation, long date,
-            String description, String id) {
-        ByteBuffer b = ByteBuffer.allocate(GuestLink.META_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        b.putInt(GuestLink.META_MAGIC).putInt(1).putInt(flags).putInt(format).putInt(w).putInt(h)
-                .putInt(orientation).putInt(special).putLong(date).putInt(0).putInt(0);
-        b.put(description.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
-        b.position(432);
-        b.put(id.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
-        return b.array();
-    }
-
     /** Every rule an accepted answer must meet. Null when it does, else what it broke. */
     static String broken(Object r, int op, int maxW, int maxH) {
         if (!(r instanceof GuestLink.Answer)) return null;
@@ -234,7 +218,7 @@ public final class HostChecks {
         if (a.status != GuestLink.OK) {
             boolean clean = a.status == GuestLink.UNSUPPORTED || a.status == GuestLink.INVALID
                     || a.status == GuestLink.INTERNAL || a.status == GuestLink.BUSY;
-            return clean && a.pixels == null && a.meta == null ? null : "bad failure answer " + a.status;
+            return clean && a.pixels == null ? null : "bad failure answer " + a.status;
         }
         if (a.format < GuestLink.FORMAT_JPEG || a.format > GuestLink.FORMAT_WBMP) return "format";
         if (op == GuestLink.OP_FRAMES) {
@@ -261,16 +245,6 @@ public final class HostChecks {
             for (int i = 0; i < a.pixels.length; i += 4) {
                 int al = a.pixels[i + 3] & 0xff;
                 for (int c = 0; c < 3; c++) if ((a.pixels[i + c] & 0xff) > al) return "colour above alpha";
-            }
-        } else if (op == GuestLink.OP_METADATA) {
-            GuestLink.Meta m = a.meta;
-            if (m == null) return "no record";
-            for (String t : new String[] {m.description, m.exposureTime, m.fNumber, m.iso, m.sceneCaptureType,
-                    m.documentId, m.instanceId, m.originalDocumentId}) {
-                for (char ch : t.toCharArray()) if (ch < 0x20 || ch > 0x7e) return "text character " + (int) ch;
-            }
-            if (m.description.length() >= GuestLink.TEXT_CHARS || m.documentId.length() >= GuestLink.ID_CHARS) {
-                return "text length";
             }
         } else {
             if (a.extra != 0 && !(a.extra == 1 && GuestLink.mayBeAnimated(a.format))) {
@@ -370,14 +344,6 @@ public final class HostChecks {
         above[8] = 9; // red 9 over alpha 4
         expectRefused("frame colour above alpha", (in, out) -> out.write(cat(reply(R, 0, GuestLink.FORMAT_GIF, 1, 1,
                 2, above.length), above, end(0))), GuestLink.OP_FRAMES);
-        long date = System.currentTimeMillis() - 86400000L;
-        Object okm = stub((in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(3, 4, 3, 90, date, "A camera", "xmp.did:1"), end(0))), GuestLink.OP_METADATA, 0, 0, 2000);
-        if (okm instanceof GuestLink.Answer && "xmp.did:1".equals(((GuestLink.Answer) okm).meta.documentId)) {
-            pass("control metadata", "");
-        } else {
-            fail("control metadata", String.valueOf(okm));
-        }
         Object late = stub((in, out) -> out.write(cat(reply(R, 0, 1, 2, 1, 0, 8), new byte[8], end(3))),
                 GuestLink.OP_THUMBNAIL, 2, 1, 2000);
         if (late instanceof GuestLink.Answer && ((GuestLink.Answer) late).status == GuestLink.INVALID) {
@@ -432,45 +398,16 @@ public final class HostChecks {
                 GuestLink.OP_PROBE);
         expectRefused("animated BMP", (in, out) -> out.write(cat(reply(R, 0, 5, 5, 5, 1, 0), end(0))),
                 GuestLink.OP_PROBE);
-        expectRefused("meta GIF marker on a JPEG", (in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(GuestLink.FORMAT_JPEG, 1, 0, 4, 3, -1, -1, "", ""), end(0))), GuestLink.OP_METADATA);
-        expectRefused("meta animated WebP marker on a PNG", (in, out) -> out.write(cat(reply(R, 0, 2, 4, 3, 0, 1024),
-                meta(GuestLink.FORMAT_PNG, 3, 0, 4, 3, -1, -1, "", ""), end(0))), GuestLink.OP_METADATA);
         streamChecks();
         mountChecks();
-        // The new formats' answers are accepted: an animated GIF's probe, a GIF's record with its marker.
+        // The new formats' answers are accepted: an animated GIF's probe.
         Object gif = stub((in, out) -> out.write(cat(reply(R, 0, 3, 5, 4, 1, 0), end(0))), GuestLink.OP_PROBE, 0, 0,
                 2000);
-        Object gifMeta = stub((in, out) -> out.write(cat(reply(R, 0, 3, 4, 3, 0, 1024),
-                meta(GuestLink.FORMAT_GIF, 1, 0, 4, 3, -1, -1, "", ""), end(0))), GuestLink.OP_METADATA, 0, 0, 2000);
-        if (gif instanceof GuestLink.Answer && ((GuestLink.Answer) gif).extra == 1
-                && gifMeta instanceof GuestLink.Answer && ((GuestLink.Answer) gifMeta).meta.specialFormat == 1) {
-            pass("animated GIF probe and GIF record accepted", "");
+        if (gif instanceof GuestLink.Answer && ((GuestLink.Answer) gif).extra == 1) {
+            pass("animated GIF probe accepted", "");
         } else {
-            fail("animated GIF probe and GIF record accepted", gif + " " + gifMeta);
+            fail("animated GIF probe accepted", String.valueOf(gif));
         }
-        expectRefused("meta control char", (in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(1, 4, 3, 90, -1, "A\u001bcamera", ""), end(0))), GuestLink.OP_METADATA);
-        expectRefused("meta line separator", (in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(1, 4, 3, 90, -1, "Aâ\u0080¨camera", ""), end(0))), GuestLink.OP_METADATA);
-        // A date in the future is the file's or the phone clock's matter, not a broken link: the record is accepted
-        // (DecodeChecks.dropFutureDate drops the date later). A date outside 1900 to 9999 is still a break.
-        Object future = stub((in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(3, 4, 3, 90, System.currentTimeMillis() + 3 * 86400000L, "", ""), end(0))),
-                GuestLink.OP_METADATA, 2, 1, 2000);
-        if (future instanceof GuestLink.Answer && ((GuestLink.Answer) future).meta != null) {
-            pass("stub meta future date accepted", "");
-        } else {
-            fail("stub meta future date accepted", String.valueOf(future));
-        }
-        expectRefused("meta year 10000", (in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(3, 4, 3, 90, 253402300799999L + 3 * 86400000L, "", ""), end(0))), GuestLink.OP_METADATA);
-        expectRefused("meta unterminated id", (in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(1, 4, 3, 90, -1, "", "a".repeat(128)), end(0))), GuestLink.OP_METADATA);
-        expectRefused("meta size mismatch", (in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(1, 5, 3, 90, -1, "", ""), end(0))), GuestLink.OP_METADATA);
-        expectRefused("meta orientation without flag", (in, out) -> out.write(cat(reply(R, 0, 1, 4, 3, 0, 1024),
-                meta(0, 4, 3, 90, -1, "", ""), end(0))), GuestLink.OP_METADATA);
     }
 
     // The VM manager's label rule for a protected VM's kernel files (virtmgr's own test cases, and the label of the
@@ -645,12 +582,11 @@ public final class HostChecks {
             cat(reply(R, 0, 1, 2, 1, 0, 8), new byte[] {1, 2, 3, 4, 5, 6, 7, 8}, end(0)),
             cat(reply(R, 0, 2, 1, 2, 90, 8), new byte[] {0, 0, 0, 0, 9, 9, 9, 9}, end(0)),
             cat(reply(R, 0, 1, 2, 1, 0, 8), new byte[8], end(3)),
-            cat(reply(R, 0, 1, 4, 3, 0, 1024), meta(15, 4, 3, 180, 1700000000000L, "Holiday", "uuid:x-1"), end(0)),
             cat(reply(R, 0, 2, 7, 9, 1, 0), end(0)),
             cat(reply(R, 3, 0, 0, 0, 0, 0), end(3)),
         };
-        int[] ops = {GuestLink.OP_THUMBNAIL, GuestLink.OP_THUMBNAIL, GuestLink.OP_THUMBNAIL, GuestLink.OP_METADATA,
-            GuestLink.OP_PROBE, GuestLink.OP_PROBE};
+        int[] ops = {GuestLink.OP_THUMBNAIL, GuestLink.OP_THUMBNAIL, GuestLink.OP_THUMBNAIL, GuestLink.OP_PROBE,
+            GuestLink.OP_PROBE};
         int refused = 0, accepted = 0, bad = 0;
         long worst = 0;
         List<String> problems = new ArrayList<>();
@@ -661,7 +597,7 @@ public final class HostChecks {
             if (s == seeds.length) {
                 reply = new byte[rnd.nextInt(2200)];
                 rnd.nextBytes(reply);
-                op = new int[] {GuestLink.OP_THUMBNAIL, GuestLink.OP_METADATA, GuestLink.OP_PROBE}[rnd.nextInt(3)];
+                op = new int[] {GuestLink.OP_THUMBNAIL, GuestLink.OP_PROBE}[rnd.nextInt(2)];
             } else {
                 reply = seeds[s].clone();
                 op = ops[s];
@@ -2056,12 +1992,50 @@ public final class HostChecks {
         Decoder.Request nb1 = thumb(d, new byte[] {10}, 2048, "y");
         Decoder.Request nb2 = thumb(d, new byte[] {10}, 2048, "y");
         long hogs = 2 * Decoder.MAX_LANE_BYTES + third;
-        check("decoder: no budget for the pixels is no strike", nb1.status == Decoder.UNAVAILABLE
-                && nb2.status == Decoder.UNAVAILABLE && d.held() == hogs && vm.stops == 0, nb1.status + " "
-                + nb2.status + ", held " + d.held());
+        check("decoder: no budget for the pixels is NO_ROOM and no strike", nb1.status == Decoder.NO_ROOM
+                && nb2.status == Decoder.NO_ROOM && d.held() == hogs && vm.stops == 0
+                && d.refusals()[Decoder.FOR_REPLY] == 2, nb1.status + " " + nb2.status + ", held " + d.held()
+                + ", refusals " + java.util.Arrays.toString(d.refusals()));
         d.release("h1", Decoder.MAX_LANE_BYTES);
         d.release("h2", Decoder.MAX_LANE_BYTES);
         d.release("h3", third);
+        // Room again: the same file is decoded, not refused from a cache.
+        Decoder.Request nb3 = thumb(d, new byte[] {10}, 2048, "y");
+        check("decoder: NO_ROOM is not cached", nb3.status == GuestLink.OK && d.held() == 0,
+                "status " + nb3.status + ", held " + d.held());
+
+        // A refusal is counted per kind and logged with its lane, the bytes asked and the bytes held, at most once
+        // per REFUSAL_LOG_MILLIS, and the next line counts what was left out.
+        java.util.List<String> lines = new java.util.concurrent.CopyOnWriteArrayList<>();
+        android.util.Log.sWarnings = (tag, msg) -> {
+            if (msg.startsWith("no room")) lines.add(msg);
+        };
+        try {
+            d = new Decoder(new FakeVm(), c);
+            String lane = "10/com.example.pictures";
+            boolean full = d.reserve(lane, Decoder.MAX_LANE_BYTES, Decoder.FOR_INPUT);
+            boolean in1 = d.reserve(lane, 4096, Decoder.FOR_INPUT);
+            boolean in2 = d.reserve(lane, 8192, Decoder.FOR_INPUT);
+            d.refused(Decoder.FOR_HANDLE, "uid:10123/user:10", 64, "the caller holds 16 decoded images");
+            int quiet = lines.size();
+            clock.addAndGet(Decoder.REFUSAL_LOG_MILLIS);
+            boolean reply = d.reserve(lane, 1 << 20);
+            int[] n = d.refusals();
+            String first = lines.isEmpty() ? "" : lines.get(0);
+            String last = lines.isEmpty() ? "" : lines.get(lines.size() - 1);
+            check("decoder: refusals are counted per kind and logged at most once per period", full && !in1 && !in2
+                    && !reply && n[Decoder.FOR_INPUT] == 2 && n[Decoder.FOR_REPLY] == 1 && n[Decoder.FOR_HANDLE] == 1
+                    && quiet == 1 && lines.size() == 2
+                    && first.equals("no room for the input of lane " + lane + ": 4096 bytes asked, the lane holds "
+                            + Decoder.MAX_LANE_BYTES + ", all lanes " + Decoder.MAX_LANE_BYTES + " of "
+                            + Decoder.MAX_HELD_BYTES)
+                    && last.startsWith("no room for the reply of lane " + lane + ": 1048576 bytes asked")
+                    && last.endsWith(", 2 more refused since the last line"),
+                    java.util.Arrays.toString(n) + ", lines " + lines);
+            d.release(lane, Decoder.MAX_LANE_BYTES);
+        } finally {
+            android.util.Log.sWarnings = null;
+        }
 
         // N3: the link ends between the pixels and the trailer: the pixel budget goes back.
         vm = new FakeVm();
@@ -2214,16 +2188,6 @@ public final class HostChecks {
         else fail("broker ping", show(ping));
 
         byte[] seed = file(images, "exif-seed.jpg");
-        t = now();
-        GuestLink.Answer meta = link.metadata(seed, seed.length, now() + 30000);
-        GuestLink.Meta m = meta.meta;
-        if (meta.status == 0 && m.orientation == 90 && "Holiday shot".equals(m.description)
-                && m.dateTakenMillis == 1794904890123L && "xmp.did:1234-abcd".equals(m.documentId)
-                && m.offsetKnown && Math.abs(m.latitude - 52.52009) < 0.001 && m.specialFormat == 2) {
-            pass("broker metadata", (now() - t) + " ms");
-        } else {
-            fail("broker metadata", show(meta));
-        }
         String[][] thumbs = {
             {"photo12.jpg", "1080", "2400", "1080", "810", "0"},
             {"photo12-rot90.jpg", "300", "200", "200", "150", "90"},
@@ -2278,11 +2242,12 @@ public final class HostChecks {
         if (colours.status == GuestLink.INVALID) pass("broker refuses colours above alpha", "");
         else fail("broker refuses colours above alpha", show(colours));
 
-        // No leak: another request's metadata and pixels must not reach the next worker.
+        // No leak: another request's metadata (its EXIF text, read for the thumbnail) and pixels must not reach the
+        // next worker.
         Random rnd = new Random();
         String marker = String.format("LK%010x", rnd.nextLong() & 0xffffffffffL);
         byte[] withMarker = replace(seed, "Holiday shot".getBytes(), marker.getBytes());
-        GuestLink.Answer mm = link.metadata(withMarker, withMarker.length, now() + 30000);
+        GuestLink.Answer mm = link.thumbnail(withMarker, withMarker.length, 64, 64, now() + 30000);
         java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(32, 1,
                 java.awt.image.BufferedImage.TYPE_INT_ARGB);
         byte[] rgba = new byte[32 * 4];
@@ -2298,8 +2263,7 @@ public final class HostChecks {
         javax.imageio.ImageIO.write(img, "png", png);
         byte[] pngBytes = png.toByteArray();
         GuestLink.Answer px = link.thumbnail(pngBytes, pngBytes.length, 64, 64, now() + 30000);
-        boolean sent = mm.status == 0 && marker.equals(mm.meta.description) && px.status == 0
-                && java.util.Arrays.equals(px.pixels, rgba);
+        boolean sent = mm.status == 0 && px.status == 0 && java.util.Arrays.equals(px.pixels, rgba);
         GuestLink.Answer scanMeta = link.hook(6, marker.getBytes(), marker.length(), now() + 30000);
         GuestLink.Answer scanPixels = link.hook(6, rgba, rgba.length, now() + 30000);
         // A text of the VM program itself, in every worker's memory (the phone VM's workers did not hold the reply
@@ -2570,10 +2534,10 @@ public final class HostChecks {
     }
 
     /**
-     * The format table, images/formats.txt: one check per line, "FILE OP W H STATUS [f=FORMAT] [s=WxH] [x=EXTRA]
-     * [sp=SPECIAL] [o=ORIENTATION]". OP is probe (with the first MAX_PROBE_BYTES only, as the service sends), thumb
-     * or meta. STATUS is a status number, or "noint": any clean answer but INTERNAL (a worker that died: a crash or a
-     * seccomp kill). A file name ending in "/" runs the check on every file of that folder.
+     * The format table, images/formats.txt: one check per line, "FILE OP W H STATUS [f=FORMAT] [s=WxH] [x=EXTRA]".
+     * OP is probe (with the first MAX_PROBE_BYTES only, as the service sends) or thumb. STATUS is a status number,
+     * or "noint": any clean answer but INTERNAL (a worker that died: a crash or a seccomp kill). A file name ending in
+     * "/" runs the check on every file of that folder.
      */
     static void formatChecks(GuestLink link, java.io.File images) throws Exception {
         java.io.File table = new java.io.File(images, "formats.txt");
@@ -2610,11 +2574,6 @@ public final class HostChecks {
         } else if (op.equals("frames")) {
             a = link.frames(f, f.length, bw, bh, now() + 45000);
             opCode = GuestLink.OP_FRAMES;
-        } else if (op.equals("meta")) {
-            // As the service sends it: a file above the buffered cap goes as its head only.
-            int len = f.length > GuestLink.MAX_BUFFERED_BYTES ? 1 << 20 : f.length;
-            a = link.metadata(f, len, now() + 45000);
-            opCode = GuestLink.OP_METADATA;
         } else {
             a = link.thumbnail(f, f.length, bw, bh, now() + 45000);
             opCode = GuestLink.OP_THUMBNAIL;
@@ -2647,11 +2606,6 @@ public final class HostChecks {
                     if (!ds.toString().equals(kv[1])) why = "durations " + ds;
                     break;
                 }
-                case "sp": if (a.meta == null || a.meta.specialFormat != Integer.parseInt(kv[1])) why = "special"; break;
-                case "o": if (a.meta == null || a.meta.orientation != Integer.parseInt(kv[1])) {
-                        why = "orientation " + (a.meta == null ? "none" : a.meta.orientation);
-                    }
-                    break;
                 default: why = "bad table key " + kv[0];
             }
         }
