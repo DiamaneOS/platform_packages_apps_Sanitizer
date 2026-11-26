@@ -3112,6 +3112,7 @@ public final class HostChecks {
         restartChecks();
         IsolationChecks.run();
         OwnerChecks.run();
+        ExportChecks.run();
         TurnChecks.run();
         CleanupChecks.run();
         ClaimChecks.run();

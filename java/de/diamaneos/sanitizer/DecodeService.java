@@ -48,8 +48,9 @@ import java.util.concurrent.Executors;
  * any of this off.
  *
  * <p>Every request is of one Android user, its owner user ({@link #ownerUser}), and is shared or per-user content
- * ({@link #shared}), as Android decodes it: the VM holds per-user content of one user at a time, shared images go
- * into any VM, and answers and decoded thumbnails are kept per owner user (Decoder, ResultCache, the handles here).
+ * ({@link #shared}). After per-user content enters a run, no image of another user enters it, shared images
+ * included. A run that took another user's image is replaced before it takes per-user content. Answers and decoded
+ * thumbnails are kept per user (Decoder, ResultCache, the handles here).
  */
 public final class DecodeService extends Service {
     private static final String TAG = "DecoderService";
@@ -125,13 +126,22 @@ public final class DecodeService extends Service {
      * The owner user of a request: the Android user whose image it is (Owners). Anything the caller may not say is
      * refused: a request whose owner user is not known never reaches the VM. Call on the binder thread.
      */
+    // Only the verified system server can assert an installed-APK or an item-bound export. These domains are
+    // per-user content to Decoder, so neither private images nor other recipients can enter their VM run.
+    private boolean exportDomain(DecodeRequest request, int uid) {
+        return request != null && ExportDomains.special(systemServer(uid, Binder.getCallingPid()), request.forUid);
+    }
+
     private int ownerUser(DecodeRequest request) {
         final int uid = Binder.getCallingUid();
         final int asked = request != null ? request.ownerUser : IDecodeService.NO_USER;
         final int forUid = request != null ? request.forUid : -1;
+        if (exportDomain(request, uid)) {
+            return mDecoder.exportOwner(asked, forUid, request.ownerPackage);
+        }
         try {
-            return Owners.decide(caller(uid), UserHandle.getUserHandleForUid(uid).getIdentifier(), asked, forUid,
-                    mUsers);
+            return Owners.decide(caller(uid), uid, UserHandle.getUserHandleForUid(uid).getIdentifier(), asked,
+                    forUid, mUsers);
         } catch (Owners.Refused e) {
             Log.w(TAG, "request refused: uid " + uid + " " + e.getMessage());
             throw new SecurityException("decode request refused: the caller " + e.getMessage());
@@ -142,6 +152,9 @@ public final class DecodeService extends Service {
     private boolean shared(DecodeRequest request) {
         final int uid = Binder.getCallingUid();
         final int forUid = request != null ? request.forUid : -1;
+        if (exportDomain(request, uid)) {
+            return false;
+        }
         return Owners.shared(caller(uid), forUid, forUid >= 0 && isSystemUi(forUid));
     }
 
@@ -152,6 +165,7 @@ public final class DecodeService extends Service {
         }
         if (isSystemUi(uid)) return Owners.Caller.SYSTEMUI;
         if (runs(uid, LAUNCHER)) return Owners.Caller.LAUNCHER;
+        if (testCaller(uid)) return Owners.Caller.TEST;
         return Owners.Caller.APP;
     }
 
@@ -168,10 +182,42 @@ public final class DecodeService extends Service {
         }
 
         @Override
+        public boolean actsInProfileGroup(int uid) {
+            return checkPermission("android.permission.INTERACT_ACROSS_USERS", -1, uid)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        }
+
+        @Override
         public int userOf(int uid) {
             return UserHandle.getUserHandleForUid(uid).getIdentifier();
         }
+
+        @Override
+        public boolean nameable(int user, int uid) {
+            final long token = Binder.clearCallingIdentity();
+            try {
+                final UserHandle named = UserHandle.of(user);
+                final UserManager users = getSystemService(UserManager.class);
+                if (!users.isUserUnlocked(named) || users.isQuietModeEnabled(named)) return false;
+                final boolean hidden = createContextAsUser(named, 0).getSystemService(UserManager.class)
+                        .isPrivateProfile();
+                return !hidden || checkPermission("android.permission.ACCESS_HIDDEN_PROFILES_FULL", -1, uid)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            } catch (RuntimeException e) {
+                return false;
+            } finally {
+                Binder.restoreCallingIdentity(token);
+            }
+        }
     };
+
+    // A test caller (Callers: debuggable builds only): the frameworks decode client's tests or the self-test.
+    private boolean testCaller(int uid) {
+        if (!DebugBuild.debuggable()) return false;
+        final String[] packages = getPackageManager().getPackagesForUid(uid);
+        if (packages == null || packages.length != 1) return false;
+        return Callers.CLIENT_TESTS.equals(packages[0]) || Callers.SELF_TEST.equals(packages[0]);
+    }
 
     // The system server's pid, from its decode gate's provider (which runs only in the system server): the system
     // uid alone cannot tell the system server from other processes of that uid. Looked up once, at the first call

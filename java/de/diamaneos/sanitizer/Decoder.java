@@ -261,6 +261,8 @@ final class Decoder implements GuestLink.Budget {
     private final Scheduler mScheduler = new Scheduler();
     private final Scheduler mSmall = new Scheduler();
     private final ResultCache mCache = new ResultCache();
+    // Export numbers remain unique while requests, VM state or cached answers can survive.
+    private final ExportDomains mExportDomains = new ExportDomains();
     private final Object mLock = new Object();
     private long mHeld;
     // Each lane's share of mHeld, changed in place: giving bytes back allocates nothing, so it cannot fail halfway.
@@ -323,6 +325,11 @@ final class Decoder implements GuestLink.Budget {
     private int mBoundRequests;
     // Images that brought the VM down, per owner user: digest to {ends seen, refused until}. Access ordered, bounded.
     private final Map<Integer, LinkedHashMap<String, long[]>> mPoison = new HashMap<>();
+
+    /** The authenticated service selects an export in this Decoder's lifetime namespace. */
+    int exportOwner(int user, int mode, String identity) {
+        return mExportDomains.owner(user, mode, identity);
+    }
 
     Decoder(Vm vm) {
         this(vm, SystemClock::uptimeMillis);

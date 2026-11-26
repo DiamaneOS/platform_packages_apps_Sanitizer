@@ -48,14 +48,41 @@ final class OwnerChecks {
         }
 
         @Override
+        public boolean actsInProfileGroup(int uid) {
+            return uid == 1_010_070; // a work profile app holding INTERACT_ACROSS_USERS
+        }
+
+        @Override
         public int userOf(int uid) {
             return uid / 100_000;
         }
+
+        @Override
+        public boolean nameable(int user, int uid) {
+            // User 13 is locked, the work profile 10 in quiet mode when QUIET, Private Space (11) hidden.
+            return user != 13 && !(user == 10 && QUIET[0]) && (user != 11 || uid == 10_050);
+        }
     };
+    static final boolean[] QUIET = {false};
 
     static String decide(Owners.Caller caller, int callerUser, int asked, int forUid) {
         try {
-            return String.valueOf(Owners.decide(caller, callerUser, asked, forUid, USERS));
+            // A caller of no permission (app id 10999) of that user.
+            return String.valueOf(Owners.decide(caller, callerUser * 100_000 + 10_999, callerUser, asked, forUid,
+                    USERS));
+        } catch (Owners.Refused e) {
+            return "refused";
+        }
+    }
+
+    // A request straight from an app process (not the system server) naming {@code asked}: a test caller.
+    static String direct(int uid, int asked) {
+        return direct(Owners.Caller.TEST, uid, asked);
+    }
+
+    static String direct(Owners.Caller caller, int uid, int asked) {
+        try {
+            return String.valueOf(Owners.decide(caller, uid, uid / 100_000, asked, -1, USERS));
         } catch (Owners.Refused e) {
             return "refused";
         }
@@ -87,8 +114,36 @@ final class OwnerChecks {
                 decide(ss, 0, 12, 10_050).equals("12"), decide(ss, 0, 12, 10_050));
         check("owners: an app may not have another user's image named outside its profile group",
                 decide(ss, 0, 12, 10_066).equals("refused"), decide(ss, 0, 12, 10_066));
-        check("owners: a work profile app's request for its parent user's image",
-                decide(ss, 0, 0, 1_010_057).equals("0"), decide(ss, 0, 0, 1_010_057));
+        check("owners: a work profile app may not have its parent user's image named",
+                decide(ss, 0, 0, 1_010_057).equals("refused"), decide(ss, 0, 0, 1_010_057));
+        check("owners: a work profile app may not have its sibling Private Space's image named",
+                decide(ss, 0, 11, 1_010_057).equals("refused"), decide(ss, 0, 11, 1_010_057));
+        check("owners: a work profile app with INTERACT_ACROSS_USERS names its parent and its sibling",
+                decide(ss, 0, 0, 1_010_070).equals("0") && decide(ss, 0, 11, 1_010_070).equals("11"),
+                decide(ss, 0, 0, 1_010_070) + " " + decide(ss, 0, 11, 1_010_070));
+        check("owners: INTERACT_ACROSS_USERS stays within the profile group",
+                decide(ss, 0, 12, 1_010_070).equals("refused"), decide(ss, 0, 12, 1_010_070));
+        check("owners: a test caller with INTERACT_ACROSS_USERS_FULL names any user, as Android lets it act",
+                direct(10_050, 12).equals("12"), direct(10_050, 12));
+        check("owners: a test caller with INTERACT_ACROSS_USERS names its profile group only",
+                direct(1_010_070, 0).equals("0") && direct(1_010_070, 12).equals("refused"),
+                direct(1_010_070, 0) + " " + direct(1_010_070, 12));
+        check("owners: a test caller without a permission names only its own user",
+                direct(10_999, 10).equals("refused") && direct(1_010_999, 0).equals("refused"), "");
+        check("owners: a production app caller holding the permissions (MediaProvider) names only its own user",
+                direct(Owners.Caller.APP, 10_050, 12).equals("refused")
+                        && direct(Owners.Caller.APP, 10_050, 10).equals("refused")
+                        && direct(Owners.Caller.APP, 1_010_070, 0).equals("refused")
+                        && direct(Owners.Caller.APP, 1_010_070, 10).equals("10"),
+                direct(Owners.Caller.APP, 10_050, 12) + " " + direct(Owners.Caller.APP, 1_010_070, 0));
+        QUIET[0] = true;
+        final String quiet = direct(10_050, 10);
+        QUIET[0] = false;
+        check("owners: a test caller names no locked user, no profile in quiet mode and no hidden profile",
+                direct(10_050, 13).equals("refused") && quiet.equals("refused")
+                        && direct(1_010_070, 11).equals("refused") && direct(10_050, 11).equals("11")
+                        && direct(10_050, 10).equals("10"),
+                direct(10_050, 13) + " " + quiet + " " + direct(1_010_070, 11));
         check("owners: SystemUI names every owner", decide(Owners.Caller.SYSTEMUI, 0, 12, -1).equals("12")
                 && decide(Owners.Caller.SYSTEMUI, 0, -10000, -1).equals("refused"),
                 decide(Owners.Caller.SYSTEMUI, 0, -10000, -1));
