@@ -25,6 +25,7 @@ final class Callers {
     static final String[] PRODUCTION = {
         "com.android.providers.media.module",
         "com.android.systemui",
+        "com.android.launcher3",
     };
 
     // The device tests of the frameworks decode client (DiamaneOSDecodeClientTests, platform-signed like this app, so
