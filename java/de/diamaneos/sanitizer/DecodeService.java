@@ -135,6 +135,8 @@ public final class DecodeService extends Service {
     private int ownerUser(DecodeRequest request) {
         final int uid = Binder.getCallingUid();
         final int asked = request != null ? request.ownerUser : IDecodeService.NO_USER;
+        // DiamaneOS: only the verified media-sharing clone of the authenticated provider's user.
+        if (MediaCloneUsers.allows(this, uid, asked)) return asked;
         final int forUid = request != null ? request.forUid : -1;
         if (exportDomain(request, uid)) {
             return mDecoder.exportOwner(asked, forUid, request.ownerPackage);

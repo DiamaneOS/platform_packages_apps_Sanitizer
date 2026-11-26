@@ -146,21 +146,30 @@ final class GuestVm implements Decoder.Vm {
             if (mLinks[i] != null) mLinks[i].close();
             mLinks[i] = null;
         }
-        if (mVm != null) {
-            mRuns.stopping();
+        if (mVm == null) return;
+        final int generation = mRuns.current();
+        mRuns.stopping();
+        Exception failure = null;
+        if (!mRuns.confirmed(generation)) {
             try {
+                // AVF stop waits for the VM process to exit. close alone swallows a failed stop, so is no proof.
                 mVm.stop();
+                mRuns.ended(generation, null);
             } catch (Exception e) {
+                failure = e;
                 Log.w(TAG, "stop", e);
             }
-            try {
-                mVm.close();
-            } catch (Exception e) {
-                Log.w(TAG, "close", e);
-            }
+        }
+        try {
+            mVm.close();
+        } catch (Exception e) {
+            Log.w(TAG, "close", e);
+        }
+        if (!mRuns.confirmed(generation)) {
+            // Keep the platform reference for another try. No fresh start or user switch may pass this stop.
+            throw new IllegalStateException("VM teardown not confirmed", failure);
         }
         mVm = null;
-        mRuns.stopping();
     }
 
     private void start() throws IOException {
@@ -182,34 +191,42 @@ final class GuestVm implements Decoder.Vm {
                 @Override public void delete() throws Exception { vmm.delete(NAME); }
                 @Override public VirtualMachine create() throws Exception { return vmm.create(NAME, config); }
             }, (message, cause) -> Log.w(TAG, message + ": " + printable(causes(cause))));
-            vm.setCallback(mCallbacks, new VirtualMachineCallback() {
-                @Override public void onPayloadStarted(VirtualMachine v) {}
-                @Override public void onPayloadReady(VirtualMachine v) {}
-                @Override public void onPayloadFinished(VirtualMachine v, int exitCode) {}
-                @Override public void onError(VirtualMachine v, int errorCode, String message) {
-                    String error = printable("VM error " + errorCode + ": " + message);
-                    Log.e(TAG, "VM start " + generation + ": " + error);
-                    mRuns.ended(generation, error);
-                }
-                @Override public void onStopped(VirtualMachine v, int reason) {
-                    Log.w(TAG, "VM start " + generation + " stopped, reason " + reason);
-                    mRuns.ended(generation, null);
-                }
-            });
-            vm.run();
+            vm.setCallback(mCallbacks, callbacks(generation));
+            // Retain custody before run, which can fail after the platform has begun starting the VM.
             mVm = vm;
+            vm.run();
             Log.i(TAG, "VM started, " + (mMemoryBytes >> 20) + " MiB");
         } catch (ReflectiveOperationException e) {
-            mRuns.ended(generation, "custom VM API");
+            if (mVm == null) mRuns.ended(generation, "custom VM API");
+            else mRuns.error(generation, "custom VM API");
             throw new IOException("custom VM API", e);
         } catch (Exception e) {
             // The VM manager's own reason (a refused label, scattered memory, no protected VMs) goes to the log in
             // full, with every cause.
             String error = printable(causes(e));
-            mRuns.ended(generation, error);
+            if (mVm == null) mRuns.ended(generation, error);
+            else mRuns.error(generation, error);
             Log.e(TAG, "VM start failed, " + (mMemoryBytes >> 20) + " MiB: " + error, e);
             throw new IOException("VM start: " + causes(e), e);
         }
+    }
+
+    private VirtualMachineCallback callbacks(final int generation) {
+        return new VirtualMachineCallback() {
+            @Override public void onPayloadStarted(VirtualMachine v) {}
+            @Override public void onPayloadReady(VirtualMachine v) {}
+            @Override public void onPayloadFinished(VirtualMachine v, int exitCode) {}
+            @Override public void onError(VirtualMachine v, int errorCode, String message) {
+                String error = printable("VM error " + errorCode + ": " + message);
+                mRuns.error(generation, error);
+                Log.e(TAG, "VM start " + generation + ": " + error);
+            }
+            @Override public void onStopped(VirtualMachine v, int reason) {
+                // Publish termination before logging, which can fail while memory is scarce.
+                mRuns.ended(generation, null);
+                Log.w(TAG, "VM start " + generation + " stopped, reason " + reason);
+            }
+        };
     }
 
     // The hidden raw VM API by reflection. DiamaneOS's Virtualization makes the same calls directly in a twin

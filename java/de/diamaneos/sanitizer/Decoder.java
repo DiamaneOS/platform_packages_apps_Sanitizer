@@ -1213,7 +1213,7 @@ final class Decoder implements GuestLink.Budget {
             boolean stoppedOk = false;
             try {
                 wasRunning = mVm.isRunning();
-                if (wasRunning) mVm.stop();
+                mVm.stop(); // an unusable start may still need teardown confirmation
                 stoppedOk = true;
             } finally {
                 if (!stoppedOk) {
@@ -1631,7 +1631,8 @@ final class Decoder implements GuestLink.Budget {
                             + (r.mSentTo >= 0 ? " in VM start " + r.mSentTo
                             : " not sent") + ", " + (r.userWaiting ? "urgent" : "background") + ", waited "
                             + (started - r.queuedAt) + " ms, vm " + (now - started) + " ms, status " + r.status
-                            + ", total " + (now - r.mFirstQueuedAt) + " ms, run had users " + r.mRunBefore);
+                            + ", total " + (now - r.mFirstQueuedAt) + " ms, run had users " + r.mRunBefore
+                            + ", lane " + r.lane);
                 }
             } catch (Throwable t) {
                 // a log line is no reason to keep anything

@@ -20,6 +20,10 @@ package android.os;
 public final class SystemClock {
     private SystemClock() {}
 
+    public static void sleep(long millis) {
+        try { Thread.sleep(millis); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
     public static long uptimeMillis() {
         return System.nanoTime() / 1000000;
     }

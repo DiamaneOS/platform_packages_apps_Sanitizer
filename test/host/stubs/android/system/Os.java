@@ -67,6 +67,10 @@ public final class Os {
         return f;
     }
 
+    public static byte[] getxattr(String path, String name) throws ErrnoException {
+        throw new ErrnoException("getxattr unavailable in host checks", 5);
+    }
+
     public static StructStat fstat(FileDescriptor fd) throws ErrnoException {
         File f = of(fd, "fstat");
         if (f.statFails) throw new ErrnoException("fstat", OsConstants.EIO);

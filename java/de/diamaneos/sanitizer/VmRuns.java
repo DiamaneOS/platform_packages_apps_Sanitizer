@@ -68,19 +68,30 @@ final class VmRuns {
 
     /** Whether the current start runs: begun and not ended. */
     synchronized boolean running() {
-        return mCurrent > 0 && mEnded < mCurrent;
+        return mCurrent > 0 && mEnded < mCurrent && how(mCurrent) == 0;
     }
 
     /** Whether that start is the current one and runs. */
     synchronized boolean running(int start) {
-        return start == mCurrent && mEnded < start;
+        return start == mCurrent && mEnded < start && how(start) == 0;
     }
 
-    /** This service stops the current start. */
+    /** This service requested a stop. It is no confirmation that teardown completed. */
     synchronized void stopping() {
         if (mCurrent == 0) return;
         record(mCurrent, ASKED);
-        mEnded = Math.max(mEnded, mCurrent);
+        notifyAll();
+    }
+
+    /** Only a successful platform stop or a stopped callback confirms teardown. */
+    synchronized boolean confirmed(int start) {
+        return start > 0 && mEnded >= start;
+    }
+
+    /** An error callback makes a start unusable, but is no stopped callback. */
+    synchronized void error(int start, String error) {
+        record(start, ON_ITS_OWN);
+        if (start == mCurrent) mLastError = error;
         notifyAll();
     }
 

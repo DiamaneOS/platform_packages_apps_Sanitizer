@@ -3123,6 +3123,8 @@ public final class HostChecks {
         TransferChecks.run();
         FdChannelChecks.run();
         VmRunsChecks.run();
+        GuestVmChecks.run();
+        MediaCloneChecks.run();
         System.out.println("DONE pass=" + sPass + " fail=" + sFail + " in " + (System.nanoTime() - T0) / 1000000
                 + " ms");
         System.exit(sFail == 0 ? 0 : 1);
