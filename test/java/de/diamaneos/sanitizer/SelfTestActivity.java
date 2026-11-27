@@ -247,7 +247,7 @@ public class SelfTestActivity extends Activity {
                 SystemClock.sleep(400);
             }
         }, GuestLink.OP_THUMBNAIL);
-        expectRefused("unknown status", fd -> writeAll(fd, cat(reply(R, 7, 0, 0, 0, 0, 0), end(E, 7))),
+        expectRefused("unknown status", fd -> writeAll(fd, cat(reply(R, 9, 0, 0, 0, 0, 0), end(E, 9))),
                 GuestLink.OP_PROBE);
         expectRefused("failure with values", fd -> writeAll(fd, cat(reply(R, 3, 1, 5, 5, 0, 0), end(E, 3))),
                 GuestLink.OP_PROBE);
