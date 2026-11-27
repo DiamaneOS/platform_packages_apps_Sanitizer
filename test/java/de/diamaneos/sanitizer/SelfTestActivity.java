@@ -58,6 +58,8 @@ import de.diamaneos.sanitizer.decode.Thumbnail;
  * same service through binder, resolved by its action like MediaProvider binds it. "fds" checks only that the
  * service closes a request's descriptor on every way out, through binder, no VM needed. "prepare" only makes the
  * images folder below and logs "READY" and its path.
+ * The optional "functional" flag with "host" checks the authenticated product guest and Binder service.
+ * All six functional images are required and a skipped check fails this route.
  *
  * <p>The VM's kernel and initramfs (signed with the test key that test builds' pvmfw trusts) are pushed to
  * /data/local/tmp/decoder-vm/, whose label the VM manager accepts, and the test images to this app's external files
@@ -92,7 +94,9 @@ public class SelfTestActivity extends Activity {
                     productPing();
                 } else {
                     hostChecks();
-                    if (!"host".equals(mode)) vmChecks();
+                    if ("host".equals(mode) && getIntent().getBooleanExtra("functional", false)) {
+                        functionalChecks();
+                    } else if (!"host".equals(mode)) vmChecks();
                 }
             } catch (Throwable t) {
                 fail("crash", Log.getStackTraceString(t));
@@ -106,6 +110,10 @@ public class SelfTestActivity extends Activity {
     }
 
     private void pass(String what, String detail) {
+        if (getIntent().getBooleanExtra("functional", false) && detail.startsWith("skipped")) {
+            fail(what, "required functional check " + detail);
+            return;
+        }
         mPass++;
         log("PASS " + what + (detail.isEmpty() ? "" : ": " + detail));
     }
@@ -433,6 +441,21 @@ public class SelfTestActivity extends Activity {
     }
 
     // --- Against the real VM --------------------------------------------------------------------------------------
+
+    private void functionalChecks() throws Exception {
+        final File images = new File(getExternalFilesDir(null), "images");
+        for (String name : new String[] {"photo12.jpg", "photo12-rot90.jpg", "exif-seed.jpg",
+                "p3-chart.jpg", "anim.gif", "ultrahdr.jpg"}) {
+            final File image = new File(images, name);
+            if (!image.isFile() || !image.canRead() || image.length() == 0) {
+                fail("functional fixture", name);
+                return;
+            }
+        }
+        productPing();
+        binderChecks(images);
+        log("FUNCTIONAL complete");
+    }
 
     private byte[] read(File f) throws IOException {
         return Files.readAllBytes(f.toPath());
