@@ -88,8 +88,12 @@ public class SelfTestActivity extends Activity {
                     log("DONE pass=" + mPass + " fail=" + mFail);
                     return;
                 }
-                hostChecks();
-                if (!"host".equals(mode)) vmChecks();
+                if ("ping".equals(mode)) {
+                    productPing();
+                } else {
+                    hostChecks();
+                    if (!"host".equals(mode)) vmChecks();
+                }
             } catch (Throwable t) {
                 fail("crash", Log.getStackTraceString(t));
             }
@@ -440,6 +444,26 @@ public class SelfTestActivity extends Activity {
                 true, SystemClock.uptimeMillis() + millis).forUser(Decoder.ANY_USER));
         r.releaseCharge();
         return r;
+    }
+
+    /** Admission control only: the authenticated product images carry no self-test hooks. */
+    private void productPing() {
+        GuestVm vm = new GuestVm(this, DecoderApp.VM_KERNEL, DecoderApp.VM_INITRD,
+                TEST_VM_MIB << 20, true);
+        Decoder decoder = new Decoder(vm);
+        final long start = SystemClock.uptimeMillis();
+        try {
+            Decoder.Request ping = call(decoder, GuestLink.OP_PING, 0, 0, null, 60000);
+            if (ping.status == GuestLink.OK) {
+                pass("authenticated product ping " + TEST_VM_MIB + " MiB",
+                        "status 0 after " + (SystemClock.uptimeMillis() - start) + " ms");
+            } else {
+                fail("authenticated product ping " + TEST_VM_MIB + " MiB",
+                        "status " + ping.status + " after " + (SystemClock.uptimeMillis() - start) + " ms");
+            }
+        } finally {
+            vm.stop();
+        }
     }
 
     private void vmChecks() throws Exception {
