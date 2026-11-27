@@ -1864,6 +1864,12 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
         for (uint32_t y = 0; y < c.tileH && ty * c.tileH + y < c.outH; y++) {
             uint32_t gy = ty * c.tileH + y;
             if (gy < cr.y || gy >= cr.y + cr.h) continue;  // outside the clean aperture
+            // Skip pixel conversion for rows the region scaler discards.
+            if (c.codec == kHevc && gRegion.on &&
+                (gRegion.next < gRegion.y0 || gRegion.next >= gRegion.y0 + gRegion.h)) {
+                ++gRegion.next;
+                continue;
+            }
             for (uint32_t tx = 0; tx < c.cols; tx++) {
                 uint32_t x0 = tx * c.tileW;
                 if (x0 >= c.outW) break;
