@@ -117,6 +117,7 @@ void color_warm_up();                                     // in the broker, befo
 extern bool gFlip;
 extern bool gWidePixels;
 extern bool gStraightPixels;
+extern bool gPackedAvif;
 void color_apply16(uint8_t* row, uint32_t w, bool premultiplied);
 
 // ---------------------------------------------------------------------------------------------------------------

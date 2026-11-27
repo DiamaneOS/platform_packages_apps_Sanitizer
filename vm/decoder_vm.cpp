@@ -292,6 +292,7 @@ uint32_t gRotation = 0;
 bool gFlip = false;
 bool gWidePixels = false;
 bool gStraightPixels = false;
+bool gPackedAvif = false;
 
 uint32_t gGainW = 0, gGainH = 0;
 bool gGainPass = false;
@@ -1878,6 +1879,8 @@ constexpr size_t kPrefixBytes = 1u << 20;
         data = pre;
         size = got;
     }
+    gPackedAvif = rq.op == kOpRegion && (rq.arg4 >> 16) == 7;
+    if (gPackedAvif && format != kFormatAvif) worker_exit(kExitUnsupported);
     gWidePixels = (request_pixel_format(rq) & 1) != 0;
     gStraightPixels = (request_pixel_format(rq) & 2) != 0;
     if (gStraightPixels && rq.op == kOpThumbnail && format != kFormatWebp) {

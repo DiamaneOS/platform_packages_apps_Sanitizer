@@ -382,7 +382,7 @@ final class GuestLink implements Closeable {
 
     Answer region(Source source, int left, int top, int width, int height, int sample, int pixelFormat,
             long deadline) throws IOException {
-        if (!regionArgsOk(left, top, width, height, sample) || pixelFormat < 0 || pixelFormat > 3) {
+        if (!regionArgsOk(left, top, width, height, sample) || pixelFormat < 0 || (pixelFormat > 3 && pixelFormat != 7)) {
             throw new IllegalArgumentException("region format");
         }
         return call(OP_REGION, left, top, width, height, sample | (pixelFormat << 16), source, deadline);
@@ -515,7 +515,7 @@ final class GuestLink implements Closeable {
             final int requestedFormat = op == OP_THUMBNAIL ? arg2 : op == OP_REGION ? arg4 >>> 16 : 0;
             check(a.pixelFormat == 0 || (a.status == OK && (op == OP_THUMBNAIL || op == OP_REGION)),
                     "wide operation");
-            check(a.status != OK || a.pixelFormat == requestedFormat, "reply pixel format");
+            check(a.status != OK || a.pixelFormat == (op == OP_REGION && requestedFormat == 7 ? 3 : requestedFormat), "reply pixel format");
             check((a.pixelFormat & 2) == 0 || op == OP_REGION
                     || op == OP_THUMBNAIL && a.pixelFormat == 2 && a.format == FORMAT_WEBP,
                     "straight operation");

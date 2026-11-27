@@ -179,8 +179,9 @@ constexpr uint32_t kProbeMetadata = 1u << 17;
 constexpr uint32_t kProbePlainJpegHeader = 1u << 18;
 
 constexpr uint32_t request_pixel_format(const Request& request) {
-    return request.op == kOpThumbnail ? request.arg2
+    const uint32_t format = request.op == kOpThumbnail ? request.arg2
            : request.op == kOpRegion || request.op == kOpGainRegion ? request.arg4 >> 16 : 0;
+    return request.op == kOpRegion && format == 7 ? 3 : format;
 }
 
 constexpr uint32_t request_sample(const Request& request) {

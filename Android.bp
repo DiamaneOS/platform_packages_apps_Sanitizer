@@ -147,6 +147,7 @@ cc_defaults {
         "libwebp-decode",
         "libhevcdec",
         "libdav1d",
+        "libyuv",
         "libpiex",
         "decoder_vm_dng_sdk",
         "libdng_sdk",

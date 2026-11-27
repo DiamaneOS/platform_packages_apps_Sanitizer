@@ -38,6 +38,7 @@
 #include <algorithm>
 
 #include <dav1d/dav1d.h>
+#include <libyuv.h>
 
 #include "ihevc_typedefs.h"
 #include "ihevc_defs.h"
@@ -1792,6 +1793,7 @@ void source_pixel_info(File* file) {
     }
 }
 
+#include "avif_packed.h"
 bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* sink) {
     const size_t bytes = gWidePixels ? 8 : 4;
     Layer& c = plan->color;
@@ -1839,13 +1841,15 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
         color_from_cicp(c.nclx.primaries, c.nclx.transfer);
     }
     gRegion.mode = kRegionArea;  // a region: an area filter (the codec's own scaling is not Skia's sampling)
-    const bool straightScaling = c.codec == kAv1 && plan->hasAlpha && gOutcome.bitDepth > 8
+    const bool straightScaling = c.codec == kAv1 && (plan->hasAlpha || gPackedAvif) && gOutcome.bitDepth > 8
             && gWidePixels && gStraightPixels && gRegion.on && gRegion.sample > 1;
     if (!start_output(&scaler, cr.w, cr.h, maxW, maxH, sink, straightScaling)) return false;
     scaler.premultiplied = plan->premultiplied;
     scaler.independent = straightScaling && !plan->premultiplied;
     Coeffs k = {};
     bool alphaFull = true;
+    AvifPackedPlanes packed;
+    Nclx packedColor = {};
     for (uint32_t ty = 0; ty < c.rows; ty++) {
         for (uint32_t tx = 0; tx < c.cols; tx++) {
             uint32_t index = ty * c.cols + tx;
@@ -1856,10 +1860,19 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
             const Pic& p0 = pics[0];
             Nclx n = c.nclx.known ? c.nclx : p0.stream;
             k = coeffs_for(n.known ? n.matrix : 2, n.known && n.full, p0.mono);
+            packedColor = n;
             if (plan->hasAlpha) {
                 const Pic& a0 = pics[c.cols];
                 alphaFull = a.nclx.known ? a.nclx.full : (a0.stream.known ? a0.stream.full : true);
             }
+        }
+        if (ty == 0 && gPackedAvif && pics[0].shift == 2 && (!plan->hasAlpha || pics[c.cols].shift == 2) && alphaFull &&
+                !(cr.x & 1) && !(cr.y & 1) && (c.cols == 1 || !(c.tileW & 1)) && (c.rows == 1 || !(c.tileH & 1)))
+            if (!packed.init(c.outW, c.outH, c.tileW, c.tileH, cr, plan->hasAlpha)) return false;
+        if (packed.memory) {
+            for (uint32_t tx = 0; tx < c.cols; tx++)
+                if (!packed.append(pics[tx], plan->hasAlpha ? &pics[c.cols + tx] : nullptr, tx * c.tileW, ty * c.tileH)) return false;
+            continue;
         }
         for (uint32_t y = 0; y < c.tileH && ty * c.tileH + y < c.outH; y++) {
             uint32_t gy = ty * c.tileH + y;
@@ -1889,6 +1902,7 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
             if (!scaler_push(&scaler, row + static_cast<size_t>(cr.x) * bytes)) return false;
         }
     }
+    if (packed.memory) return packed.emit(sink, row, scaler.ow, scaler.oh, packedColor);
     return scaler_done(&scaler) && sink_flush(sink);
 }
 

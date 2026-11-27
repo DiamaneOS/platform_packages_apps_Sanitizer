@@ -602,7 +602,7 @@ public final class DecodeService extends Service {
     private Thumbnail region(DecodeRequest request, int left, int top, int width, int height, int sample, int uid,
             int owner) {
         if (!GuestLink.regionArgsOk(left, top, width, height, sample) || request == null
-                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0
+                || (request.pixelFormat != 7 && DecodeChecks.bytesPerPixel(request.pixelFormat) == 0)
                 || request.gainmapOnly && request.pixelFormat != 0
                 || request.gainmapPreview) {
             Thumbnail t = new Thumbnail();
