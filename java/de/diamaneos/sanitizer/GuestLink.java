@@ -120,6 +120,8 @@ final class GuestLink implements Closeable {
     static final int STRAIGHT_PIXELS = 0x200;
     static final int PROBE_METADATA = 1 << 17;
     static final int PROBE_PLAIN_JPEG_HEADER = 1 << 18;
+    static final int PROBE_HEIF_TRANSFORM_SHIFT = 19;
+    static final int PROBE_HEIF_TRANSFORM_MASK = 15 << PROBE_HEIF_TRANSFORM_SHIFT;
 
     static final int HEADER_BYTES = 32;
     static final int END_BYTES = 8;
@@ -224,6 +226,7 @@ final class GuestLink implements Closeable {
         int bitDepth = 8;
         boolean hasAlpha = true;
         boolean plainJpegHeader;
+        int heifTransform;
         int colorSpace; // checked named or custom scalar colour tag
         float[] colorDescription;
         int loops; // frames: how often the animation plays, 0 forever
@@ -572,7 +575,8 @@ final class GuestLink implements Closeable {
                     checkFormat(a.format);
                     checkSize(a.width, a.height, MAX_DIMENSION, MAX_DIMENSION);
                     if (a.extra > 1) {
-                        check((a.extra & ~(1 | (31 << 8) | (1 << 16) | PROBE_METADATA | PROBE_PLAIN_JPEG_HEADER)) == 0
+                        check((a.extra & ~(1 | (31 << 8) | (1 << 16) | PROBE_METADATA | PROBE_PLAIN_JPEG_HEADER
+                                | PROBE_HEIF_TRANSFORM_MASK)) == 0
                                 && (a.extra & PROBE_METADATA) != 0, "probe metadata flags");
                         a.bitDepth = (a.extra >>> 8) & 31;
                         check(a.bitDepth == 1 || a.bitDepth == 2 || a.bitDepth == 4 || a.bitDepth == 8
@@ -581,6 +585,9 @@ final class GuestLink implements Closeable {
                         a.plainJpegHeader = (a.extra & PROBE_PLAIN_JPEG_HEADER) != 0;
                         check(!a.plainJpegHeader || (a.status == OK && a.format == FORMAT_JPEG && a.bitDepth == 8
                                 && !a.hasAlpha && a.sourceError == 0), "gain metadata negative");
+                        a.heifTransform = (a.extra & PROBE_HEIF_TRANSFORM_MASK) >>> PROBE_HEIF_TRANSFORM_SHIFT;
+                        check(a.heifTransform == 0 || (a.format == FORMAT_HEIF && a.heifTransform <= 8),
+                                "HEIF display transform");
                         a.extra &= 1;
                     }
                     // Only GIF, WebP, PNG (APNG), HEIF and AVIF can be animated.

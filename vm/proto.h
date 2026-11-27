@@ -177,6 +177,8 @@ constexpr uint32_t kProbeDepthShift = 8;
 constexpr uint32_t kProbeAlpha = 1u << 16;
 constexpr uint32_t kProbeMetadata = 1u << 17;
 constexpr uint32_t kProbePlainJpegHeader = 1u << 18;
+constexpr uint32_t kProbeHeifTransformShift = 19;
+constexpr uint32_t kProbeHeifTransformMask = 15u << kProbeHeifTransformShift;
 
 constexpr uint32_t request_pixel_format(const Request& request) {
     const uint32_t format = request.op == kOpThumbnail ? request.arg2
@@ -206,9 +208,12 @@ constexpr bool bit_depth_ok(uint32_t depth) {
     return depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 10 || depth == 12 || depth == 16;
 }
 
-constexpr bool probe_metadata_ok(uint32_t extra) {
+constexpr bool probe_metadata_ok(uint32_t extra, uint32_t format) {
+    const uint32_t transform = (extra & kProbeHeifTransformMask) >> kProbeHeifTransformShift;
     return extra <= 1 ||
-           ((extra & ~(1u | (31u << kProbeDepthShift) | kProbeAlpha | kProbeMetadata | kProbePlainJpegHeader)) == 0 &&
+           ((extra & ~(1u | (31u << kProbeDepthShift) | kProbeAlpha | kProbeMetadata | kProbePlainJpegHeader
+                       | kProbeHeifTransformMask)) == 0 &&
+            (transform == 0 || (format == kFormatHeif && transform <= 8)) &&
             (extra & kProbeMetadata) != 0 && bit_depth_ok((extra >> kProbeDepthShift) & 31));
 }
 

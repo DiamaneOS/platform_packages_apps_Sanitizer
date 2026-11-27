@@ -1907,7 +1907,8 @@ constexpr size_t kPrefixBytes = 1u << 20;
         put_le32(msg + 12, h);
         put_le32(msg + 16, (animated && may_be_animated(format) ? 1u : 0u) |
                 (gOutcome.bitDepth << kProbeDepthShift) | (gOutcome.hasAlpha ? kProbeAlpha : 0) | kProbeMetadata
-                | (format == kFormatJpeg && gOutcome.plainJpegHeader ? kProbePlainJpegHeader : 0));
+                | (format == kFormatJpeg && gOutcome.plainJpegHeader ? kProbePlainJpegHeader : 0)
+                | (format == kFormatHeif ? gOutcome.heifTransform << kProbeHeifTransformShift : 0));
         put_le32(msg + 20, gColorSpace);
         if (!write_all(0,msg,sizeof(msg))) worker_exit(kExitDecodeFailed);
         worker_exit(sink_color_description(&sink) && sink_flush(&sink) ? kExitOk : kExitDecodeFailed);
@@ -2624,7 +2625,7 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         }
         const uint32_t fmt=le32(msg+4), pw=le32(msg+8), ph=le32(msg+12), anim=le32(msg+16), cs=le32(msg+20);
         if (memcmp(msg,"DPR2",4)!=0 || !reported_format_ok(format,fmt) || pw==0 || ph==0
-                || pw>kMaxDimension || ph>kMaxDimension || !color_space_ok(cs) || !probe_metadata_ok(anim)
+                || pw>kMaxDimension || ph>kMaxDimension || !color_space_ok(cs) || !probe_metadata_ok(anim, format)
                 || ((anim&1)!=0 && !may_be_animated(format))
                 || ((anim & kProbePlainJpegHeader) != 0 && (format != kFormatJpeg || (anim & kProbeAlpha) != 0
                         || ((anim >> kProbeDepthShift) & 31) != 8))) {

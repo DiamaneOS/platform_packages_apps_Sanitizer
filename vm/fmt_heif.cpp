@@ -137,6 +137,7 @@ struct Reader {
 struct Box {
     uint32_t type;
     Span body;  // after the header
+    bool extendsToEnd;
 };
 
 // The children of a box, one at a time. A box that runs past its parent is an error, except at the top level of a
@@ -155,6 +156,7 @@ struct BoxWalker {
         if (s.n - at < 8) return topLevel ? stop() : fail();
         Reader r = {s, at, false};
         uint64_t size = r.u32();
+        b->extendsToEnd = size == 0;
         b->type = r.u32();
         if (size == 1) {
             if (!r.has(8)) return topLevel ? stop() : fail();
@@ -246,7 +248,7 @@ struct File {
     Span idat;
     bool hasPrimary;
     uint32_t primary;
-    bool hasMeta;
+    bool boundedMeta;  // a size-zero top-level meta can extend beyond the probe prefix
     Track tracks[kMaxTracks];
     uint32_t nTracks;
 };
@@ -473,7 +475,6 @@ bool parse_meta(File* f, Span body) {
         if (p.bad) return false;
         f->hasPrimary = true;
     }
-    f->hasMeta = true;
     return true;
 }
 
@@ -655,6 +656,7 @@ bool parse_file(const uint8_t* data, size_t size, File* f) {
             ftyp = true;
         } else if (b.type == fourcc("meta")) {
             if (meta || !complete || !parse_meta(f, b.body)) return false;
+            f->boundedMeta = !b.extendsToEnd;
             meta = true;
         } else if (b.type == fourcc("moov")) {
             if (moov) return false;
@@ -734,11 +736,15 @@ bool ispe(const File* f, const Item* it, uint32_t* w, uint32_t* h) {
 
 // The display transform: mirrored left to right first when flip, then turned clockwise by deg. irot and imir apply
 // in the order the item lists them. Mirroring after a turn is the same as turning the other way after the mirror.
-void transform_of(const File* f, const Item* it, bool* flip, uint32_t* deg) {
+// The tiny decode accepts reserved property bits. A header may replace it only for fully specified properties.
+bool transform_of(const File* f, const Item* it, bool* flip, uint32_t* deg) {
+    bool complete = true;
     bool fl = false;
     uint32_t r = 0;
     for (uint32_t i = 0; i < it->nAssoc; i++) {
         const Prop& p = f->props[it->assoc[i] - 1];
+        if (p.type != fourcc("irot") && p.type != fourcc("imir")) continue;
+        if (p.body.n != 1 || p.body.p[0] > (p.type == fourcc("irot") ? 3 : 1)) complete = false;
         if (p.body.n < 1) continue;
         if (p.type == fourcc("irot")) {
             r = (r + 360 - 90 * (p.body.p[0] & 3)) % 360;  // irot turns anticlockwise
@@ -751,6 +757,7 @@ void transform_of(const File* f, const Item* it, bool* flip, uint32_t* deg) {
     }
     *flip = fl;
     *deg = r;
+    return complete;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1673,7 +1680,7 @@ bool make_plan(File* f, Plan* plan, bool headerOnly) {
     if (f->hasPrimary) {
         Item* it = find_item(f, f->primary);
         if (it == nullptr) return false;
-        transform_of(f, it, &plan->flip, &plan->degrees);
+        const bool validTransform = transform_of(f, it, &plan->flip, &plan->degrees);
         if (headerOnly) {
             // The stored size: ispe, which every image item carries, after the crop (clap).
             plan->color.rows = plan->color.cols = 1;
@@ -1687,6 +1694,10 @@ bool make_plan(File* f, Plan* plan, bool headerOnly) {
             plan->color.outW = plan->crop.w;
             plan->color.outH = plan->crop.h;
             item_colour(f, it, &plan->color);
+            if (f->boundedMeta && !f->cut && track == nullptr && validTransform && it->nAssoc != 0 && it->hasLoc
+                    && (it->type == kHevc || it->type == fourcc("grid")) && all_understood(f, it)) {
+                gOutcome.heifTransform = 1 + plan->degrees / 90 + (plan->flip ? 4 : 0);
+            }
             return true;
         }
         if (!layer_from_item(f, it, &plan->color)) return false;

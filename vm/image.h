@@ -242,6 +242,7 @@ struct Outcome {
     uint32_t bitDepth = 8;
     bool hasAlpha = true;
     bool plainJpegHeader = false;
+    uint32_t heifTransform = 0;  // 0 when unknown, else 1 + clockwise quarter turns + 4 if mirrored first
     bool animated;     // probe: more than one frame
     bool unsupported;  // a valid file of a kind the VM does not decode (answered UNSUPPORTED, not INVALID)
     bool jpegPreview;  // a raw file decoded as its JPEG preview: reported as a JPEG, as Skia's codec for it

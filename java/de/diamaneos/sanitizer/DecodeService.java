@@ -448,6 +448,7 @@ public final class DecodeService extends Service {
                         info.bitDepth = r.answer.bitDepth;
                         info.hasAlpha = r.answer.hasAlpha;
                         info.plainJpegHeader = r.answer.plainJpegHeader;
+                        info.heifTransform = r.answer.heifTransform;
                     }
                     // The callers' own checks, once more before anything leaves.
                     if (DecodeChecks.check(info) != null) {
