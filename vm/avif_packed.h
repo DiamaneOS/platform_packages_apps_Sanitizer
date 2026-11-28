@@ -52,7 +52,10 @@ struct AvifPackedPlanes {
                 input[2][(view.y / 2 + y) * cw + (view.x + view.w - 1) / 2] = 0;
         }
         uint32_t y = view.y * width + view.x, uv = view.y / 2 * cw + view.x / 2, dst = destTop * sw, dstUv = destTop / 2 * scw;
-        if (libyuv::I420Scale_12(input[0] + y, width, input[1] + uv, cw, input[2] + uv, cw, view.w, view.h,
+        if (sw == crop.w && sh == crop.h) {
+            if (libyuv::I010ToP010(input[0] + y, width, input[1] + uv, cw, input[2] + uv, cw,
+                    scaled[0] + dst, sw, scaled[1] + 2 * dstUv, 2 * scw, view.w, view.h)) return false;
+        } else if (libyuv::I420Scale_12(input[0] + y, width, input[1] + uv, cw, input[2] + uv, cw, view.w, view.h,
                 scaled[0] + dst, sw, scaled[1] + dstUv, scw, scaled[2] + dstUv, scw, sw, destHeight, libyuv::kFilterBox)) return false;
         return !alpha || !libyuv::ScalePlane_16(input[3] + y, width, view.w, view.h, scaled[3] + dst, sw, sw, destHeight, libyuv::kFilterBox);
     }
@@ -65,8 +68,14 @@ struct AvifPackedPlanes {
         if (gRegion.left % gRegion.sample || gRegion.top % gRegion.sample || x0 + outW > sw || y0 + outH > sh) return false;
         for (uint32_t y = 0; y < outH; y++) {
             auto* packed = reinterpret_cast<uint32_t*>(row + sw * 4);
-            if (libyuv::I010ToAR30Matrix(scaled[0] + (y0 + y) * sw, sw, scaled[1] + ((y0 + y) / 2) * scw, scw,
-                    scaled[2] + ((y0 + y) / 2) * scw, scw, reinterpret_cast<uint8_t*>(packed), sw * 4, matrix, sw, 1)) return false;
+            const uint16_t* luma = scaled[0] + (y0 + y) * sw;
+            const uint32_t uv = (y0 + y) / 2 * scw;
+            auto* output = reinterpret_cast<uint8_t*>(packed);
+            // Stock keeps P010 when no resize was requested and uses planar I010 after resizing.
+            const int status = resize
+                    ? libyuv::I010ToAR30Matrix(luma, sw, scaled[1] + uv, scw, scaled[2] + uv, scw, output, sw * 4, matrix, sw, 1)
+                    : libyuv::P010ToAR30Matrix(luma, sw, scaled[1] + 2 * uv, 2 * scw, output, sw * 4, matrix, sw, 1);
+            if (status) return false;
             for (uint32_t x = 0; x < outW; x++) {
                 uint32_t pixel = packed[x0 + x];
                 for (int channel = 0; channel < 3; channel++) store_wide16(row + x * 8 + channel * 2,
