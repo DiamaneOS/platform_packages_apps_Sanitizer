@@ -38,6 +38,13 @@ final class ExportChecks {
                 ExportDomains.special(true, ExportDomains.APK_ASSETS)
                         && ExportDomains.special(true, ExportDomains.SHORTCUT_ITEM)
                         && !ExportDomains.special(true, -1), "bounded markers");
+        // No caller makes a '?shortcut:' lane: such a name is an ordinary named lane of its user, never one bucket
+        // shared across users.
+        check("lanes: a '?shortcut:' name stays a lane of its user",
+                QuotaLanes.of(10, "?shortcut:p/41", true, 1000, ExportDomains.SHORTCUT_ITEM).equals("10/?shortcut:p/41")
+                        && !QuotaLanes.of(10, "?shortcut:p/41", true, 1000, ExportDomains.SHORTCUT_ITEM)
+                                .equals(QuotaLanes.of(11, "?shortcut:p/41", true, 1000, ExportDomains.SHORTCUT_ITEM)),
+                QuotaLanes.of(10, "?shortcut:p/41", true, 1000, ExportDomains.SHORTCUT_ITEM));
         for (int i = 0; i < 1100; i++) {
             domains.owner(10, ExportDomains.APK_ASSETS, "evict" + i);
         }

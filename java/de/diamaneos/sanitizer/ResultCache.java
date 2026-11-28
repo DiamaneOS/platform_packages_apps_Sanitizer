@@ -22,7 +22,6 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Objects;
 
 /**
  * Checked VM answers by the content of the file: SHA-256 of the bytes plus the operation, its arguments and the
@@ -42,9 +41,8 @@ final class ResultCache {
     private static final class Key {
         final byte[] digest;
         final int op, a, b, c, d, e, user;
-        final String shortcutLane;
 
-        Key(byte[] digest, int op, int a, int b, int c, int d, int e, int user, String shortcutLane) {
+        Key(byte[] digest, int op, int a, int b, int c, int d, int e, int user) {
             this.digest = digest;
             this.op = op;
             this.a = a;
@@ -53,7 +51,6 @@ final class ResultCache {
             this.d = d;
             this.e = e;
             this.user = user;
-            this.shortcutLane = shortcutLane;
         }
 
         @Override
@@ -61,13 +58,12 @@ final class ResultCache {
             if (!(o instanceof Key)) return false;
             Key k = (Key) o;
             return op == k.op && a == k.a && b == k.b && c == k.c && d == k.d && e == k.e && user == k.user
-                    && Objects.equals(shortcutLane, k.shortcutLane) && Arrays.equals(digest, k.digest);
+                    && Arrays.equals(digest, k.digest);
         }
 
         @Override
         public int hashCode() {
-            return Arrays.hashCode(digest) * 31 + op * 7 + a * 3 + b + c * 5 + d * 11 + e * 13 + user * 1009
-                    + Objects.hashCode(shortcutLane) * 31;
+            return Arrays.hashCode(digest) * 31 + op * 7 + a * 3 + b + c * 5 + d * 11 + e * 13 + user * 1009;
         }
     }
 
@@ -111,13 +107,7 @@ final class ResultCache {
 
     /** The key of a request with three more arguments (a region's width, height and sample size). */
     static Object key(byte[] digest, int op, int a, int b, int c, int d, int e, int user) {
-        return new Key(digest, op, a, b, c, d, e, user, null);
-    }
-
-    /** A worker-failure refusal for the same bytes and operation within an authenticated shortcut recipient lane. */
-    static Object shortcutRefusalKey(Object key, String lane) {
-        Key k = (Key) key;
-        return new Key(k.digest, k.op, k.a, k.b, k.c, k.d, k.e, Decoder.NO_USER, lane);
+        return new Key(digest, op, a, b, c, d, e, user);
     }
 
     /** The answer, with one more reference to its pixels' budget for the caller, or null. */

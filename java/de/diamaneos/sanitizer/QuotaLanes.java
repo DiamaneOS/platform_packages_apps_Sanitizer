@@ -7,12 +7,6 @@ final class QuotaLanes {
         if (server && named != null && named.startsWith("?gate:")) {
             return "?gate:uid" + (forUid >= 0 ? forUid : callerUid);
         }
-        if (server && forUid == ExportDomains.SHORTCUT_ITEM && named != null && named.startsWith("?shortcut:")) {
-            final int nonce = named.indexOf('/');
-            if (nonce > 0) {
-                return named.substring(0, nonce);
-            }
-        }
         return user + "/" + (named == null ? "" : named);
     }
 }
