@@ -1588,8 +1588,11 @@ void close_decoder(Decoder* d) {
 }
 
 bool decode_tile(const File* f, const Layer& l, Decoder* d, uint32_t index, uint32_t slot, Pic* pic) {
-    Span s;
+    Span s, previous;
     if (!layer_sample(f, l, index, &s)) return false;
+    if (gPackedAvif && d->codec == kAv1 && !l.fromTrack && index >= l.cols &&
+            slot < kMaxGridColumns && d->av1.held[slot] && l.tiles[index - l.cols]->nExt == 1 &&
+            layer_sample(f, l, index - l.cols, &previous) && s.p == previous.p && s.n == previous.n) return true;
     bool ok = d->codec == kHevc ? hevc_decode(&d->hevc, l.hvcc, s, slot, pic) : av1_decode(&d->av1, s, slot, pic);
     if (ok && d->codec == kHevc) pic->mono = l.hvcc.chroma == 0;
     if (!l.fromTrack && s.p != nullptr && (s.p < f->data.p || s.p >= f->data.p + f->data.n) &&
