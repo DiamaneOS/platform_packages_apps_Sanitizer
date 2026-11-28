@@ -293,6 +293,7 @@ bool gFlip = false;
 bool gWidePixels = false;
 bool gStraightPixels = false;
 bool gPackedAvif = false;
+bool gJpegRows = false;  // kOpJpegRows: the whole image as one region, any size
 
 uint32_t gGainW = 0, gGainH = 0;
 bool gGainPass = false;
@@ -471,7 +472,7 @@ static bool region_points(RegionAsk& r, uint32_t iw, uint32_t ih, uint32_t fw, u
 bool region_output(Scaler* s, uint32_t iw, uint32_t ih, Sink* sink, bool straightScaling) {
     RegionAsk& r = gRegion;
     uint32_t fw = r.fullW != 0 ? r.fullW : iw, fh = r.fullH != 0 ? r.fullH : ih;
-    if (!region_args_ok(r.left, r.top, r.width, r.height, r.sample) || iw == 0 || ih == 0 || iw > fw || ih > fh ||
+    if ((!gJpegRows && !region_args_ok(r.left, r.top, r.width, r.height, r.sample)) || iw == 0 || ih == 0 || iw > fw || ih > fh ||
         r.left >= fw || r.top >= fh || r.width > fw - r.left || r.height > fh - r.top) {
         return false;
     }
@@ -511,7 +512,7 @@ bool region_output(Scaler* s, uint32_t iw, uint32_t ih, Sink* sink, bool straigh
     }
     // Never more than the request allows (the broker checks it again) nor than the VM makes.
     if (ow > region_out(r.width, r.sample) || oh > region_out(r.height, r.sample) ||
-        static_cast<uint64_t>(ow) * oh > (gWidePixels ? kMaxPixels / 2 : kMaxPixels)) {
+        (!gJpegRows && static_cast<uint64_t>(ow) * oh > (gWidePixels ? kMaxPixels / 2 : kMaxPixels))) {
         return false;
     }
     uint32_t sw = r.mode == kRegionArea ? r.w : ow, sh = r.mode == kRegionArea ? r.h : oh;
@@ -1210,6 +1211,13 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
     // with Adobe's marker stores its inks inverted.
     bool cmyk = cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK;
     bool inverted = cinfo.saw_Adobe_marker;
+    if (gJpegRows && (cmyk || jpeg_has_multiple_scans(&cinfo) || in->fd >= 0 || err.sourceError != 0 ||
+                      (cinfo.num_components != 1 && cinfo.num_components != 3) || cinfo.image_width != gRegion.width ||
+                      cinfo.image_height != gRegion.height || !jpeg_plain_header(in->pre, in->preLen, iccValidated))) {
+        gOutcome.unsupported = true;
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
     cinfo.out_color_space = cmyk ? JCS_CMYK : JCS_EXT_RGBA;
     cinfo.scale_num = 1;
     cinfo.scale_denom = 1;
@@ -1957,6 +1965,14 @@ constexpr size_t kPrefixBytes = 1u << 20;
         worker_exit(decode_gain_region(data, size, rq.arg0, rq.arg1, rq.arg2, rq.arg3, request_sample(rq), baseWidth,
                                        baseHeight, &sink) ? complete() : failed());
     }
+    if (rq.op == kOpJpegRows) {
+        // Every row once: a region of the whole image at sample 1, of the plain baseline JPEG decode_jpeg_src checks.
+        gRegion = {true, 0, 0, rq.arg0, rq.arg1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+        gJpegRows = true;
+        gOutcome.unsupported = format != kFormatJpeg;
+        uint32_t w, h;
+        worker_exit(!gOutcome.unsupported && decode(kMaxDimension, kMaxDimension, false, &w, &h) ? complete() : failed());
+    }
     if (rq.op == kOpRegion) {
         // A region of the stored image at full detail, never turned or mirrored (as Android's region decoder).
         gRotation = 0;
@@ -2682,9 +2698,12 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         // A region: at most the reply size its request allows, never turned, no gain map.
         box = tw <= region_out(rq.arg2, request_sample(rq)) && th <= region_out(rq.arg3, request_sample(rq)) && turn == 0 && gw == 0;
     }
+    const bool rows = rq.op == kOpJpegRows;  // exactly the stored size asked, opaque, any number of pixels
+    if (rows) box = tw == rq.arg0 && th == rq.arg1 && turn == 0 && gw == 0 && format == kFormatJpeg;
     // The small lane's worker decodes at most kSmallPixels (larger sources go on to the big lane): a larger reply from
     // it is refused here, so the host never meets it.
-    uint64_t maxPixels = std::min(gSmallLane ? kSmallPixels : kMaxPixels, wide ? kMaxPixels / 2 : kMaxPixels);
+    uint64_t maxPixels = rows ? static_cast<uint64_t>(rq.arg0) * rq.arg1
+                              : std::min(gSmallLane ? kSmallPixels : kMaxPixels, wide ? kMaxPixels / 2 : kMaxPixels);
     if (memcmp(hdr, "DSR4", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > maxPixels || !box ||
         (rot != 0 && rot != 180 && !turned) || (cs & ~(kWidePixels | kStraightPixels | 15u)) != 0 || !color_space_ok(cs & ~(kWidePixels | kStraightPixels)) ||
         pixelFormat != request_pixel_format(rq) || ((wide || straight) && gw != 0) ||
@@ -2747,7 +2766,7 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         // A worker that stops early, or sends a colour above alpha (only a compromised one does), ends here. The
         // promised length is kept with zeros and the trailer carries the verdict, so Android tells a bad file or a
         // failed worker from a broken link.
-        if (got != static_cast<ssize_t>(want) || !((inGain || gainOp) ? opaque(gStripe, want) : wide ? premultiplied_wide(gStripe, want, straight) : straight || premultiplied(gStripe, want))) {
+        if (got != static_cast<ssize_t>(want) || !((inGain || gainOp || rows) ? opaque(gStripe, want) : wide ? premultiplied_wide(gStripe, want, straight) : straight || premultiplied(gStripe, want))) {
             bool bad = got == static_cast<ssize_t>(want);
             Ended e = end_worker(w, true);
             verdict = bad ? kInvalid : late_status(e);
@@ -2821,7 +2840,7 @@ bool serve_one(int c) {
     bool hook = false;
 #endif
     if (rq.op != kOpPing && rq.op != kOpProbe && rq.op != kOpThumbnail && rq.op != kOpFrames && rq.op != kOpRegion &&
-        rq.op != kOpGainmap && rq.op != kOpGainRegion &&
+        rq.op != kOpGainmap && rq.op != kOpGainRegion && rq.op != kOpJpegRows &&
         !hook) {
         return false;
     }
@@ -2834,12 +2853,14 @@ bool serve_one(int c) {
         refuse = kInvalid;
     } else if (rq.op == kOpPing) {
         refuse = kOk;
-    } else if (gSmallLane && (streamed || rq.inputLen > kSmallInputBytes || rq.op == kOpFrames)) {
+    } else if (gSmallLane && (streamed || rq.inputLen > kSmallInputBytes || rq.op == kOpFrames || rq.op == kOpJpegRows)) {
         refuse = kBigLane;
     } else if (!hook && format == kFormatUnknown) {
         refuse = kUnsupported;
     } else if (rq.op == kOpThumbnail && rq.arg3 == 1 && format != kFormatJpeg) {
         refuse = kInvalid;
+    } else if (rq.op == kOpJpegRows && format != kFormatJpeg) {
+        refuse = kUnsupported;
     } else if (!streamed && rq.inputLen > kMaxBufferedBytes && !input_fits(rq.inputLen, meminfo("MemAvailable"))) {
         refuse = kBusy;
     } else if ((rq.op == kOpThumbnail || rq.op == kOpFrames || rq.op == kOpGainmap) &&
