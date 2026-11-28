@@ -74,6 +74,7 @@ public final class HealthProvider extends ContentProvider {
         int[] refused = d.refusals();
         pw.println("no room since start: " + refused[Decoder.FOR_INPUT] + " at read, " + refused[Decoder.FOR_REPLY]
                 + " at reply, " + refused[Decoder.FOR_HANDLE] + " for handles");
+        pw.println("held for callers now: " + d.held() + " bytes"); // 0 when idle: no stream or handle left
         d.dumpLifecycle(pw);
         pw.println(ok ? "health ok" : "health FAIL");
     }

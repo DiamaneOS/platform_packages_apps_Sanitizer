@@ -41,6 +41,7 @@ final class Handles {
         // Ultra HDR: the gain map, if any, read through readGainmapStripe.
         byte[] gain;
         int gainWidth, gainHeight, gainStripeRows;
+        JpegRows rows; // a one-pass JPEG: its stripes come from the stream, pixels is null
         private Decoder.Charge mCharge;
         private long mExpires;
 
@@ -83,7 +84,7 @@ final class Handles {
         int held = 0;
         for (Held x : mHandles.values()) if (x.uid == h.uid && x.owner == h.owner) held++;
         if (held >= PER_CALLER) {
-            mDecoder.refused(Decoder.FOR_HANDLE, lane(h.uid, h.owner), h.pixels.length,
+            mDecoder.refused(Decoder.FOR_HANDLE, lane(h.uid, h.owner), h.pixels != null ? h.pixels.length : 0,
                     "the caller holds " + held + " decoded images");
             return 0;
         }
@@ -120,7 +121,18 @@ final class Handles {
      * no gain map, an index past the end). Copied with this held: a release or an expiry meanwhile waits until the
      * copy is done, so the pixels stay charged while they are read (a stripe is at most MAX_STRIPE_BYTES).
      */
-    synchronized byte[] stripe(long handle, int uid, int index, boolean gain) {
+    byte[] stripe(long handle, int uid, int index, boolean gain) {
+        JpegRows rows = rows(handle, uid, gain);
+        return rows != null ? rows.read(index) : copy(handle, uid, index, gain);
+    }
+
+    // A stream's reads wait on the stream itself, never with this table held.
+    private synchronized JpegRows rows(long handle, int uid, boolean gain) {
+        Held h = get(handle, uid);
+        return h == null || gain ? null : h.rows;
+    }
+
+    private synchronized byte[] copy(long handle, int uid, int index, boolean gain) {
         Held h = get(handle, uid);
         if (h == null || (gain && h.gain == null)) return null;
         int rowsPer = gain ? h.gainStripeRows : h.stripeRows;
@@ -151,6 +163,7 @@ final class Handles {
             Held h = it.next().getValue();
             if (h.mExpires <= now) {
                 it.remove();
+                if (h.rows != null) h.rows.close();
                 if (h.mCharge != null) h.mCharge.release();
                 h.mCharge = null;
             }
@@ -164,6 +177,7 @@ final class Handles {
     // With this held.
     private void drop(long handle, Held h) {
         mHandles.remove(handle);
+        if (h.rows != null) h.rows.close();
         if (h.mCharge != null) h.mCharge.release();
         h.mCharge = null;
     }

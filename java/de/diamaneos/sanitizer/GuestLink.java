@@ -72,6 +72,8 @@ final class GuestLink implements Closeable {
     static final int OP_GAIN_REGION = 9;
     /** In a gain reply's extra: the gain image is greyscale, R = G = B (vm/proto.h kGainMono). */
     static final int GAIN_MONO = 1 << 17;
+    /** Every row of a large plain JPEG once (vm/proto.h kOpJpegRows): after its header the rows stay on the link. */
+    static final int OP_JPEG_ROWS = 10;
     static final int MAX_REGION_SAMPLE = 64;
     /** With a thumbnail's rotation: its pixels were mirrored left to right before the turn (vm/proto.h kMirrored). */
     static final int MIRRORED = 1 << 16;
@@ -238,6 +240,7 @@ final class GuestLink implements Closeable {
         int frameHeight; // a frame band: the whole frame's height
         byte[] pixels; // thumbnail
         long reserved; // budget taken for the pixels, given back by whoever ran the call
+        boolean rows; // OP_JPEG_ROWS: the pixels follow on the link, read with rows()
         boolean noBudget; // INTERNAL because the service had no memory for the pixels, not because a worker died
 
         /** The checked values, for logs and test reports. Never the pixels. */
@@ -526,7 +529,8 @@ final class GuestLink implements Closeable {
             // Only successful image replies carry a nondefault named colour tag.
             check(a.colorSpace >= COLOR_SRGB && a.colorSpace <= 8
                     && (a.colorSpace == COLOR_SRGB || (a.status == OK && (op == OP_PROBE
-                    || op == OP_THUMBNAIL || op == OP_HOOK || op == OP_FRAMES || op == OP_REGION))), "colour space");
+                    || op == OP_THUMBNAIL || op == OP_HOOK || op == OP_FRAMES || op == OP_REGION || op == OP_JPEG_ROWS))),
+                    "colour space");
             if (mOnReply != null) {
                 Runnable r = mOnReply;
                 mOnReply = null;
@@ -546,7 +550,8 @@ final class GuestLink implements Closeable {
             }
             if (a.colorSpace == 8) {
                 check(payload >= 64 && (op == OP_PROBE ? payload == 64 : op == OP_FRAMES
-                        ? payload <= MAX_FRAMES_BYTES : payload <= 64L + MAX_PIXELS*4L + GAIN_BLOCK_BYTES + MAX_GAIN_PIXELS*4L),
+                        ? payload <= MAX_FRAMES_BYTES : op == OP_JPEG_ROWS
+                        || payload <= 64L + MAX_PIXELS*4L + GAIN_BLOCK_BYTES + MAX_GAIN_PIXELS*4L),
                         "colour description length");
                 if (mBudget != null && !mBudget.reserve(mLane, 128)) {
                     drain(payload, deadline);
@@ -594,6 +599,12 @@ final class GuestLink implements Closeable {
                     check(a.extra == 0 || (a.extra == 1 && mayBeAnimated(a.format)), "animated");
                     check(payload == 0, "probe payload");
                     break;
+                case OP_JPEG_ROWS:
+                    // Exactly the stored size asked, never turned, plain RGBA: the caller reads the pixels next.
+                    check(!mSmall && a.format == FORMAT_JPEG && a.width == arg0 && a.height == arg1 && a.extra == 0
+                            && a.pixelFormat == 0 && (payload & 0xffffffffL) == 4L * arg0 * arg1, "JPEG rows");
+                    a.rows = true;
+                    return a;
                 case OP_THUMBNAIL:
                 case OP_REGION:
                 case OP_GAINMAP:
@@ -786,6 +797,23 @@ final class GuestLink implements Closeable {
             // A link that failed between the pixels and the trailer, a late failure, bad pixels: the reservation goes
             // back here, so it can never leak.
             if (held > 0) mBudget.release(mLane, held);
+        }
+    }
+
+    /**
+     * After an OP_JPEG_ROWS header: the next n pixel bytes into b, every alpha 255, or with n 0 the trailer (OK, a cut or
+     * malformed source's INCOMPLETE or MALFORMED, else the worker's verdict). Any failure ends the link, as call does.
+     */
+    int rows(byte[] b, int n, long deadline) throws IOException {
+        try {
+            if (n == 0) return readPixelsEnd(deadline, true);
+            readInto(b, 0, n, deadline);
+            for (int i = 3; i < n; i += 4) check(b[i] == (byte) 255, "row alpha");
+            return OK;
+        } catch (IOException | RuntimeException e) {
+            close();
+            mTimedOut = e instanceof java.io.InterruptedIOException;
+            throw e instanceof IOException ? (IOException) e : new ProtocolException(e.toString());
         }
     }
 

@@ -636,6 +636,7 @@ final class Decoder implements GuestLink.Budget {
         // returns to it (takeCharge), given back here when the caller gave up.
         private Charge mCharge;
         volatile boolean died; // a worker died, or the link broke, on this file
+        volatile JpegRows rows; // OP_JPEG_ROWS: its rows, handed to the caller while this request stays in the VM
 
         Request(int op, int a, int b, byte[] file, int len, long reserved, String lane, boolean userWaiting,
                 long deadline) {
@@ -728,7 +729,7 @@ final class Decoder implements GuestLink.Budget {
                 return false;
             }
             LifecycleFaults.at("request-prepare");
-            if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK) {
+            if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK && r.op != GuestLink.OP_JPEG_ROWS) {
                 byte[] d = r.source != null ? r.digest : ResultCache.digest(r.file, r.len);
                 r.cacheKey = ResultCache.key(d, r.op, r.a, r.b, r.c, r.d, r.e, r.user);
                 r.digestHex = hex(d);
@@ -754,7 +755,8 @@ final class Decoder implements GuestLink.Budget {
             }
             // Animations always take the big lane (the small lane answers them BIG_LANE).
             boolean small = mVm.lanes() && r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK
-                    && r.op != GuestLink.OP_FRAMES && r.source == null && r.len <= GuestLink.SMALL_INPUT_BYTES;
+                    && r.op != GuestLink.OP_FRAMES && r.op != GuestLink.OP_JPEG_ROWS && r.source == null
+                    && r.len <= GuestLink.SMALL_INPUT_BYTES;
             transferred = offer(small ? mSmall : mScheduler, r);
             if (!transferred) {
                 return false;
@@ -1167,6 +1169,7 @@ final class Decoder implements GuestLink.Budget {
                 }
                 r.answer = a;
                 r.status = a.status;
+                if (a.rows && !rows(r, link)) mVm.dropLink(small, connection);
                 return;
             } catch (GuestLink.SourceFailedException e) {
                 // The caller's file failed while it was sent (it shrank or stalled). The connection is gone, the VM
@@ -1231,6 +1234,22 @@ final class Decoder implements GuestLink.Budget {
                 return;
             }
         }
+    }
+
+    // OP_JPEG_ROWS after its header: the stream's stripe on the lane's charge, the waiting caller handed the stream
+    // at once, then the request kept in the VM until the stream ends. True when the link is in step again.
+    private boolean rows(Request r, GuestLink link) throws IOException {
+        closeSource(r); // sent whole
+        if (!reserve(r.lane, JpegRows.STRIPE_BYTES, FOR_REPLY)) {
+            r.status = NO_ROOM;
+            link.close();
+            return false;
+        }
+        r.rows = new JpegRows(link, r.answer.width, r.answer.height, r.deadline, mClock);
+        r.setCharge(new Charge(this, r.lane, JpegRows.STRIPE_BYTES));
+        if (r.finish() && r.rows.await()) return true;
+        link.close();
+        return false;
     }
 
     // --- One user in the VM -----------------------------------------------------------------------------------------
@@ -1837,6 +1856,7 @@ final class Decoder implements GuestLink.Budget {
         switch (r.op) {
             case GuestLink.OP_PING: return link.ping(budget);
             case GuestLink.OP_PROBE: return link.probe(r.file, r.len, budget);
+            case GuestLink.OP_JPEG_ROWS:
             case GuestLink.OP_THUMBNAIL:
                 return link.call(r.op, r.a, r.b, r.c, r.d, r.e, GuestLink.source(r.file, r.len), budget);
             case GuestLink.OP_FRAMES: return link.frames(r.file, r.len, r.a, r.b, r.c, r.d, r.e, budget);

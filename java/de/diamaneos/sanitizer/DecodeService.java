@@ -312,6 +312,7 @@ public final class DecodeService extends Service {
         // Fairness before memory: a busy lane is refused before anything is allocated. Its descriptor is closed by
         // the binder method (closeQuietly), like on every way out before the read takes it.
         if (!mDecoder.admit(lane)) return failed;
+        boolean streaming = false;
         try {
             FdChannel.Input in = read(request, op, lane);
             if (in == null) return failed; // no reader slot, or the read did not end in time: unavailable
@@ -337,9 +338,11 @@ public final class DecodeService extends Service {
             r.c = c;
             r.d = d;
             r.e = e;
-            return mDecoder.run(r);
+            Decoder.Request done = mDecoder.run(r);
+            streaming = done.rows != null && done.rows.keepLane(() -> mDecoder.leave(lane));
+            return done;
         } finally {
-            mDecoder.leave(lane);
+            if (!streaming) mDecoder.leave(lane);
         }
     }
 
@@ -602,6 +605,7 @@ public final class DecodeService extends Service {
     // A region of the stored image at full detail (GuestLink.OP_REGION), held and read in stripes like a thumbnail.
     private Thumbnail region(DecodeRequest request, int left, int top, int width, int height, int sample, int uid,
             int owner) {
+        if (request != null && request.jpegRows) return rows(request, left, top, width, height, sample, uid, owner);
         if (!GuestLink.regionArgsOk(left, top, width, height, sample) || request == null
                 || (request.pixelFormat != 7 && DecodeChecks.bytesPerPixel(request.pixelFormat) == 0)
                 || request.gainmapOnly && request.pixelFormat != 0
@@ -614,6 +618,42 @@ public final class DecodeService extends Service {
         final int operation = request.gainmapOnly ? GuestLink.OP_GAIN_REGION : GuestLink.OP_REGION;
         return held(run(request, owner, operation, left, top, width, height, sample | (request.pixelFormat << 16)),
                 GuestLink.regionOut(width, sample), GuestLink.regionOut(height, sample), uid, owner);
+    }
+
+    // DecodeRequest.jpegRows: a large plain JPEG decoded once, its stripes behind a handle as the request's lane thread
+    // reads them from the VM (JpegRows). The request's admission slot stays taken until the stream ends.
+    private Thumbnail rows(DecodeRequest request, int left, int top, int width, int height, int sample, int uid,
+            int owner) {
+        Thumbnail t = new Thumbnail();
+        t.status = IDecodeService.STATUS_INVALID;
+        if (left != 0 || top != 0 || sample != 1 || width < 1 || height < 1 || width > GuestLink.MAX_DIMENSION
+                || height > GuestLink.MAX_DIMENSION || (long) width * height <= GuestLink.MAX_PIXELS
+                || 4L * width * height > Integer.MAX_VALUE || request.pixelFormat != 0 || request.gainmapOnly
+                || request.gainmapPreview) {
+            return t;
+        }
+        Decoder.Request r = run(request, owner, GuestLink.OP_JPEG_ROWS, width, height);
+        JpegRows rows = r.rows;
+        try {
+            t.status = rows != null ? IDecodeService.STATUS_OK
+                    : status(r.status == GuestLink.OK ? Decoder.UNAVAILABLE : r.status);
+            if (rows == null) return t;
+            t.width = width;
+            t.height = height;
+            t.stripeRows = rows.stripeRows;
+            t.colorSpace = r.answer.colorSpace;
+            t.colorDescription = r.answer.colorDescription;
+            t.gainmapParams = new float[0];
+            Handles.Held kept = new Handles.Held(uid, owner, null, width, height, rows.stripeRows);
+            kept.rows = rows;
+            t.handle = mHandles.add(kept, r);
+            if (t.handle == 0) t.status = IDecodeService.STATUS_NO_ROOM;
+            else mExpiry.postDelayed(mExpireTask, IDecodeService.HANDLE_TIMEOUT_MILLIS + 100);
+            return t;
+        } finally {
+            r.releaseCharge();
+            if (rows != null && t.handle == 0) rows.close();
+        }
     }
 
     // The answer of a thumbnail or region request behind a handle, checked against its box. The request keeps its
