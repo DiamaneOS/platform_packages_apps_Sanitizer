@@ -200,9 +200,10 @@ constexpr bool pixel_request_ok(const Request& request) {
                  request.arg1 >= 1 && request.arg1 <= 64)))) &&
            (request.op != kOpGainmap || (request.arg2 == 0 && request.arg3 == 0 && request.arg4 == 0)) &&
            (request.op != kOpGainRegion || request_pixel_format(request) == 0) &&
-           // JPEG rows: the stored size arg0 x arg1 of a baseline 8-bit JPEG with only JFIF and ICC metadata, opaque
-           // RGBA in order, else UNSUPPORTED before any pixel. A payload that fits a signed 32-bit length.
-           (request.op != kOpJpegRows || (request.arg2 == 0 && request.arg3 == 0 && request.arg4 == 0 &&
+           // JPEG rows: the stored size arg0 x arg1 of a baseline 8-bit JPEG with only JFIF and ICC metadata, its rows
+           // from arg2 on as opaque RGBA in order, else UNSUPPORTED before any pixel. A payload that fits a signed
+           // 32-bit length.
+           (request.op != kOpJpegRows || (request.arg2 < request.arg1 && request.arg3 == 0 && request.arg4 == 0 &&
                 request.arg0 >= 1 && request.arg1 >= 1 && request.arg0 <= kMaxDimension && request.arg1 <= kMaxDimension &&
                 static_cast<uint64_t>(request.arg0) * request.arg1 * 4 <= 0x7fffffffu)) &&
            (request.op != kOpFrames || (request.arg2 < kMaxTimelineFrames && request.arg3 <= kMaxFrames &&
