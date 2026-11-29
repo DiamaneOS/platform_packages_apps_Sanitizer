@@ -1357,6 +1357,10 @@ final class Decoder implements GuestLink.Budget, JpegRows.Lane {
     static final long EXPORT_PAUSE_MILLIS = 3000;
     // ...but never longer than this from its first queue, so copies are never starved.
     static final long EXPORT_HOLD_CAP_MILLIS = 4000;
+    // A background clean copy (no caller waits for it) settles briefly before claiming or switching the VM, so a
+    // direct shared decode of the same notification arrives first, and yields while shared work is recent.
+    static final long EXPORT_BACKGROUND_SETTLE_MILLIS = 500;
+    static final long EXPORT_BACKGROUND_PAUSE_MILLIS = IDLE_SWITCH_MILLIS;
 
     /**
      * Per-user content of this user follows soon: Files or the photo picker opened a view of it. When the run may not
@@ -1570,7 +1574,7 @@ final class Decoder implements GuestLink.Budget, JpegRows.Lane {
     private boolean mayRun(Request r, long now, boolean browsing, long ownFirst) {
         if (r.user == ANY_USER) return true;
         if (mTurn && !inTurn(r)) return false;
-        if (!r.shared) return fits(r.user, now);
+        if (!r.shared) return fits(r.user, now) && (mVmUser == r.user || !exportWaits(r, now));
         if (mVmUser == ANY_USER || r.user == mVmUser) return true;
         if (mVmHeld) return false;
         if (mRunUsers.contains(r.user)) return true;
@@ -1662,13 +1666,16 @@ final class Decoder implements GuestLink.Budget, JpegRows.Lane {
         for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
             for (Scheduler.Job j : queue.queued()) {
                 if (j.shared || j.user == ANY_USER || j.deadline <= now) continue;
-                if (j.userWaiting && (oldestUrgent == null || j.seq < oldestUrgent.seq)) oldestUrgent = j;
-                if (oldest == null || j.seq < oldest.seq) oldest = j;
+                final boolean waitExport = exportWaits(j, now);
+                if (!waitExport) {
+                    if (j.userWaiting && (oldestUrgent == null || j.seq < oldestUrgent.seq)) oldestUrgent = j;
+                    if (oldest == null || j.seq < oldest.seq) oldest = j;
+                }
                 if (fits(j.user, now)) {
-                    mine = true;
+                    if (mVmUser == j.user || !waitExport) mine = true;
                     continue;
                 }
-                if (oldestOther == null || j.seq < oldestOther.seq) oldestOther = j;
+                if (!waitExport && (oldestOther == null || j.seq < oldestOther.seq)) oldestOther = j;
                 if (!j.userWaiting && (oldestOtherBackground == null || j.seq < oldestOtherBackground.seq)) {
                     oldestOtherBackground = j;
                 }
@@ -1679,8 +1686,7 @@ final class Decoder implements GuestLink.Budget, JpegRows.Lane {
             // by background work once the user it is kept for paused.
             Scheduler.Job first = oldestUrgent != null ? oldestUrgent : oldest;
             if (first != null && runOnly(first.user) && (first.userWaiting || fits(first.user, now))) {
-                // A clean copy does not take a fresh run from SystemUI's shared images (exportWaits).
-                if (!exportWaits(first, now)) mVmUser = first.user;
+                mVmUser = first.user;
                 return;
             }
         }
@@ -1691,29 +1697,39 @@ final class Decoder implements GuestLink.Budget, JpegRows.Lane {
             return;
         }
         if (oldestUrgent != null) {
-            if (!fits(oldestUrgent.user, now) && !exportWaits(oldestUrgent, now)) {
+            if (!fits(oldestUrgent.user, now)) {
                 startRestart(oldestUrgent.user, SWITCH, "a request the user waits on", now);
             }
             return;
         }
         if (oldestOther == null) return;
-        if (!mine && mInVm == 0 && now - mLastUserWork >= IDLE_SWITCH_MILLIS) {
+        final long lastWork = Math.max(mLastUserWork, mLastSharedWork);
+        if (!mine && mInVm == 0 && !sharedWaiting(now) && now - lastWork >= IDLE_SWITCH_MILLIS) {
             startRestart(oldestOther.user, SWITCH, "background work, the VM's user idle", now);
         }
     }
 
     /**
      * With mUsers held: whether an export domain's request (a clean copy of an app's file, its owner above
-     * Owners.SYSTEM_OWN) a user waits on lets SystemUI's shared images go first: a shared image the run may take
-     * (of the run's user when it holds per-user content) is queued for a user who waits on it, or one went into the VM
-     * less than EXPORT_PAUSE_MILLIS ago. At most EXPORT_HOLD_CAP_MILLIS from the request's first queue. A user's own
-     * per-user content still switches at once.
+     * Owners.SYSTEM_OWN) lets SystemUI's shared images go first: an urgent copy waits up to EXPORT_HOLD_CAP_MILLIS
+     * while shared work is queued or within EXPORT_PAUSE_MILLIS, and a background copy settles briefly
+     * (EXPORT_BACKGROUND_SETTLE_MILLIS) and yields while shared work is queued or within
+     * EXPORT_BACKGROUND_PAUSE_MILLIS, up to BACKGROUND_SWITCH_MILLIS. A user's own per-user content still switches
+     * at once.
      */
     private boolean exportWaits(Scheduler.Job j, long now) {
-        if (j.user <= Owners.SYSTEM_OWN || now - ((Request) j).mFirstQueuedAt >= EXPORT_HOLD_CAP_MILLIS) {
+        if (j.user <= Owners.SYSTEM_OWN) {
             return false;
         }
-        if (mLastSharedWork >= 0 && now - mLastSharedWork < EXPORT_PAUSE_MILLIS) return true;
+        final long queuedFor = now - ((Request) j).mFirstQueuedAt;
+        if (!j.userWaiting) {
+            if (queuedFor >= BACKGROUND_SWITCH_MILLIS) return false;
+            if (queuedFor < EXPORT_BACKGROUND_SETTLE_MILLIS) return true;
+        } else if (queuedFor >= EXPORT_HOLD_CAP_MILLIS) {
+            return false;
+        }
+        final long pause = j.userWaiting ? EXPORT_PAUSE_MILLIS : EXPORT_BACKGROUND_PAUSE_MILLIS;
+        if (mLastSharedWork >= 0 && now - mLastSharedWork < pause) return true;
         for (Scheduler queue : new Scheduler[] {mScheduler, mSmall}) {
             for (Scheduler.Job q : queue.queued()) {
                 if (q.shared && q.userWaiting && q.user != ANY_USER && q.deadline > now
@@ -1917,6 +1933,8 @@ final class Decoder implements GuestLink.Budget, JpegRows.Lane {
             if (!r.shared && r.user != ANY_USER && r.user == mVmUser) {
                 mLastUserWork = now;
                 if (mRunServedAt < 0 && r.answer != null && !r.bigLane) mRunServedAt = mLastUserWork;
+            } else if (r.shared && r.user != ANY_USER) {
+                mLastSharedWork = now;
             }
             mUsers.notifyAll();
             try {

@@ -40,6 +40,21 @@ final class ExportRunChecks {
         }
     }
 
+    private static Thread backgroundRequest(Decoder d, byte[] file, int user, String lane, int[] status, int at) {
+        Thread t = new Thread(() -> {
+            if (!d.reserve(lane, file.length)) {
+                status[at] = -99;
+                return;
+            }
+            Decoder.Request q = new Decoder.Request(GuestLink.OP_THUMBNAIL, 8, 8, file, file.length, file.length,
+                    lane, false, HostChecks.FAR).forUser(user);
+            Decoder.Request r = HostChecks.taken(d.run(q));
+            status[at] = r.status;
+        });
+        t.start();
+        return t;
+    }
+
     static void run() throws Exception {
         AtomicLong clock = new AtomicLong(1000);
         Scheduler.Clock c = clock::get;
@@ -181,6 +196,69 @@ final class ExportRunChecks {
             check("export run: under steady shared images a copy is never starved (cap)",
                     HostChecks.allOk(st6) && took6 < Decoder.EXPORT_HOLD_CAP_MILLIS + 3000, "copy answered after "
                             + took6 + " ms, cap " + Decoder.EXPORT_HOLD_CAP_MILLIS);
+            // Background clean copy during SystemUI's burst (AppIcons CleanImages.background): must not preempt
+            // SystemUI's shared images by switching the VM immediately after the first shared image.
+            HostChecks.FakeVm vm7 = new HostChecks.FakeVm();
+            vm7.countStarts = true;
+            vm7.alwaysMade = () -> new ExportChecks.SlowOpChannel(HostChecks.thumbOk(8, 8), 40);
+            vm7.smallAlwaysMade = () -> new ExportChecks.SlowOpChannel(HostChecks.thumbOk(8, 8), 40);
+            Decoder d7 = new Decoder(vm7, c);
+            int export7 = d7.exportOwner(0, ExportDomains.APK_ASSETS, "installed:w:serial0");
+            int[] st7 = HostChecks.unset(3);
+            advance(clock, Decoder.IDLE_SWITCH_MILLIS + 100);
+            OwnerChecks.request(d7, new byte[] {18, 3}, 0, true, "0/com.android.systemui/bg1", st7, 0).join(60000);
+            Thread eb7 = backgroundRequest(d7, new byte[] {19, 3}, export7, export7 + "/installed:w:serial0", st7, 1);
+            advance(clock, 100);
+            Thread s8 = OwnerChecks.request(d7, new byte[] {20, 3}, 0, true, "0/com.android.systemui/bg2", st7, 2);
+            s8.join(60000);
+            eb7.join(60000);
+            Integer bg1 = start.get("0/com.android.systemui/bg1"), bg2 = start.get("0/com.android.systemui/bg2");
+            Integer bge = start.get(export7 + "/installed:w:serial0");
+            check("export run: a background copy during SystemUI's burst waits, the burst stays in one VM start",
+                    bg1 != null && bg1.equals(bg2) && bge != null && bge > bg2 && HostChecks.allOk(st7),
+                    "starts bg1 " + bg1 + " bg2 " + bg2 + " copy " + bge + ", statuses "
+                            + java.util.Arrays.toString(st7));
+            // Background clean copy arriving just ahead of SystemUI's direct decode after the VM was idle: settles
+            // briefly so the shared decode of the same notification runs in the warm VM without waiting on two restarts.
+            HostChecks.FakeVm vm8 = new HostChecks.FakeVm();
+            vm8.countStarts = true;
+            vm8.alwaysMade = () -> new ExportChecks.SlowOpChannel(HostChecks.thumbOk(8, 8), 40);
+            vm8.smallAlwaysMade = () -> new ExportChecks.SlowOpChannel(HostChecks.thumbOk(8, 8), 40);
+            Decoder d8 = new Decoder(vm8, c);
+            int export8 = d8.exportOwner(0, ExportDomains.APK_ASSETS, "installed:x:serial0");
+            int[] st8 = HostChecks.unset(3);
+            OwnerChecks.request(d8, new byte[] {21, 3}, 0, true, "0/com.android.systemui/idle0", st8, 0).join(60000);
+            advance(clock, Decoder.EXPORT_PAUSE_MILLIS + 1000);
+            Thread eb8 = backgroundRequest(d8, new byte[] {22, 3}, export8, export8 + "/installed:x:serial0", st8, 1);
+            advance(clock, 100);
+            Thread s9 = OwnerChecks.request(d8, new byte[] {23, 3}, 0, true, "0/com.android.systemui/idle1", st8, 2);
+            s9.join(60000);
+            eb8.join(60000);
+            Integer i0 = start.get("0/com.android.systemui/idle0"), i1 = start.get("0/com.android.systemui/idle1");
+            Integer ie = start.get(export8 + "/installed:x:serial0");
+            check("export run: a background copy on an idle VM settles so a shared decode right behind it goes first",
+                    i0 != null && i0.equals(i1) && ie != null && ie > i1 && HostChecks.allOk(st8),
+                    "starts idle0 " + i0 + " idle1 " + i1 + " copy " + ie + ", statuses "
+                            + java.util.Arrays.toString(st8));
+            // Fresh empty VM: a background copy arriving just before a shared decode must not claim the fresh VM
+            // through mayRun before settling.
+            HostChecks.FakeVm vm9 = new HostChecks.FakeVm();
+            vm9.countStarts = true;
+            vm9.alwaysMade = () -> new ExportChecks.SlowOpChannel(HostChecks.thumbOk(8, 8), 40);
+            vm9.smallAlwaysMade = () -> new ExportChecks.SlowOpChannel(HostChecks.thumbOk(8, 8), 40);
+            Decoder d9 = new Decoder(vm9, c);
+            int export9 = d9.exportOwner(0, ExportDomains.APK_ASSETS, "installed:y:serial0");
+            int[] st9 = HostChecks.unset(2);
+            Thread eb9 = backgroundRequest(d9, new byte[] {24, 3}, export9, export9 + "/installed:y:serial0", st9, 0);
+            advance(clock, 100);
+            Thread s10 = OwnerChecks.request(d9, new byte[] {25, 3}, 0, true, "0/com.android.systemui/fresh1", st9, 1);
+            s10.join(60000);
+            eb9.join(60000);
+            Integer f1 = start.get("0/com.android.systemui/fresh1");
+            Integer fe = start.get(export9 + "/installed:y:serial0");
+            check("export run: a background copy does not claim a fresh VM ahead of an arriving shared decode",
+                    f1 != null && fe != null && fe > f1 && HostChecks.allOk(st9),
+                    "starts fresh1 " + f1 + " copy " + fe + ", statuses " + java.util.Arrays.toString(st9));
         } finally {
             ticker.interrupt();
             Decoder.sAllSentForTest = null;
