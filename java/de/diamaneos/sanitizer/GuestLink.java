@@ -801,14 +801,23 @@ final class GuestLink implements Closeable {
     }
 
     /**
-     * After an OP_JPEG_ROWS header: the next n pixel bytes into b, every alpha 255, or with n 0 the trailer (OK, a cut or
-     * malformed source's INCOMPLETE or MALFORMED, else the worker's verdict). Any failure ends the link, as call does.
+     * After an OP_JPEG_ROWS header: the next n pixel bytes into b, every alpha 255, OK. With n 0 the trailer: OK, a cut
+     * or malformed source's INCOMPLETE or MALFORMED, else the worker's verdict. A stripe that is not opaque is a worker
+     * that ended after the header, its length kept with zeros: the rest (after bytes) is read past and its trailer's
+     * verdict (INVALID, INTERNAL, BUSY) returned, the link in step. Any other failure ends the link, as call does.
      */
-    int rows(byte[] b, int n, long deadline) throws IOException {
+    int rows(byte[] b, int n, long after, long deadline) throws IOException {
         try {
             if (n == 0) return readPixelsEnd(deadline, true);
             readInto(b, 0, n, deadline);
-            for (int i = 3; i < n; i += 4) check(b[i] == (byte) 255, "row alpha");
+            for (int i = 3; i < n; i += 4) {
+                if (b[i] == (byte) 255) continue;
+                check(after >= 0 && after <= Integer.MAX_VALUE, "rows length");
+                drain((int) after, deadline);
+                int end = readPixelsEnd(deadline, true);
+                check(end != OK && end != INCOMPLETE && end != MALFORMED, "row alpha");
+                return end;
+            }
             return OK;
         } catch (IOException | RuntimeException e) {
             close();

@@ -312,7 +312,7 @@ public final class DecodeService extends Service {
         // Fairness before memory: a busy lane is refused before anything is allocated. Its descriptor is closed by
         // the binder method (closeQuietly), like on every way out before the read takes it.
         if (!mDecoder.admit(lane)) return failed;
-        boolean streaming = false;
+        boolean handedOver = false;
         try {
             FdChannel.Input in = read(request, op, lane);
             if (in == null) return failed; // no reader slot, or the read did not end in time: unavailable
@@ -338,11 +338,10 @@ public final class DecodeService extends Service {
             r.c = c;
             r.d = d;
             r.e = e;
-            Decoder.Request done = mDecoder.run(r);
-            streaming = done.rows != null && done.rows.keepLane(() -> mDecoder.leave(lane));
-            return done;
+            handedOver = true; // from here the decoder gives the admission back (runAdmitted)
+            return mDecoder.runAdmitted(r);
         } finally {
-            if (!streaming) mDecoder.leave(lane);
+            if (!handedOver) mDecoder.leave(lane);
         }
     }
 

@@ -1213,8 +1213,7 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
     bool inverted = cinfo.saw_Adobe_marker;
     if (gJpegRows && (cmyk || jpeg_has_multiple_scans(&cinfo) || in->fd >= 0 || err.sourceError != 0 ||
                       (cinfo.num_components != 1 && cinfo.num_components != 3) || cinfo.image_width != gRegion.width ||
-                      cinfo.image_height != gRegion.top + gRegion.height ||
-                      !jpeg_plain_header(in->pre, in->preLen, iccValidated))) {
+                      cinfo.image_height != gRegion.height || !jpeg_plain_header(in->pre, in->preLen, iccValidated))) {
         gOutcome.unsupported = true;
         jpeg_destroy_decompress(&cinfo);
         return false;
@@ -1967,9 +1966,8 @@ constexpr size_t kPrefixBytes = 1u << 20;
                                        baseHeight, &sink) ? complete() : failed());
     }
     if (rq.op == kOpJpegRows) {
-        // Every row from arg2 on once: a region of the whole width at sample 1 (the rows above skipped), of the plain
-        // baseline JPEG decode_jpeg_src checks.
-        gRegion = {true, 0, rq.arg2, rq.arg0, rq.arg1 - rq.arg2, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+        // Every row once: a region of the whole image at sample 1, of the plain baseline JPEG decode_jpeg_src checks.
+        gRegion = {true, 0, 0, rq.arg0, rq.arg1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
         gJpegRows = true;
         gOutcome.unsupported = format != kFormatJpeg;
         uint32_t w, h;
@@ -2700,11 +2698,11 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         // A region: at most the reply size its request allows, never turned, no gain map.
         box = tw <= region_out(rq.arg2, request_sample(rq)) && th <= region_out(rq.arg3, request_sample(rq)) && turn == 0 && gw == 0;
     }
-    const bool rows = rq.op == kOpJpegRows;  // the stored width, the rows from arg2 on, opaque, any number of pixels
-    if (rows) box = tw == rq.arg0 && th == rq.arg1 - rq.arg2 && turn == 0 && gw == 0 && format == kFormatJpeg;
+    const bool rows = rq.op == kOpJpegRows;  // exactly the stored size asked, opaque, any number of pixels
+    if (rows) box = tw == rq.arg0 && th == rq.arg1 && turn == 0 && gw == 0 && format == kFormatJpeg;
     // The small lane's worker decodes at most kSmallPixels (larger sources go on to the big lane): a larger reply from
     // it is refused here, so the host never meets it.
-    uint64_t maxPixels = rows ? static_cast<uint64_t>(rq.arg0) * (rq.arg1 - rq.arg2)
+    uint64_t maxPixels = rows ? static_cast<uint64_t>(rq.arg0) * rq.arg1
                               : std::min(gSmallLane ? kSmallPixels : kMaxPixels, wide ? kMaxPixels / 2 : kMaxPixels);
     if (memcmp(hdr, "DSR4", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > maxPixels || !box ||
         (rot != 0 && rot != 180 && !turned) || (cs & ~(kWidePixels | kStraightPixels | 15u)) != 0 || !color_space_ok(cs & ~(kWidePixels | kStraightPixels)) ||

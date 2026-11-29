@@ -404,6 +404,13 @@ final class Decoder implements GuestLink.Budget {
         }
     }
 
+    /** Requests of this lane in the service now (admit, leave). */
+    int active(String lane) {
+        synchronized (mLock) {
+            return mActive.getOrDefault(lane, 0);
+        }
+    }
+
     void leave(String lane) {
         synchronized (mLock) {
             int active = mActive.getOrDefault(lane, 0) - 1;
@@ -718,7 +725,7 @@ final class Decoder implements GuestLink.Budget {
                 return false;
             }
             LifecycleFaults.at("request-prepare");
-            if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK && r.op != GuestLink.OP_JPEG_ROWS) {
+            if (r.op != GuestLink.OP_PING && r.op != GuestLink.OP_HOOK) {
                 byte[] d = r.source != null ? r.digest : ResultCache.digest(r.file, r.len);
                 r.cacheKey = ResultCache.key(d, r.op, r.a, r.b, r.c, r.d, r.e, r.user);
                 r.digestHex = hex(d);
@@ -796,7 +803,8 @@ final class Decoder implements GuestLink.Budget {
     private void settle(Request r) {
         if (r.cacheKey == null) return;
         boolean sameFile = r.source == null || java.util.Arrays.equals(r.digest, r.sentDigest);
-        if (r.answer != null && r.status != UNAVAILABLE && sameFile) {
+        // A stream's rows are never kept, only a verdict on its file.
+        if (r.answer != null && r.status != UNAVAILABLE && sameFile && !(r.rows != null && r.status == GuestLink.OK)) {
             LifecycleFaults.at("cache");
             mCache.put(r.cacheKey, r.answer, r.charge());
         } else if (r.died && sameFile) {
@@ -1015,7 +1023,11 @@ final class Decoder implements GuestLink.Budget {
                         }
                     } finally {
                         // The waiting caller takes the request's charge with the request, else it goes back here.
-                        if (!r.finish()) r.releaseCharge();
+                        try {
+                            if (!r.finish()) r.releaseCharge();
+                        } finally {
+                            if (r.rows != null) r.rows.laneEnded();
+                        }
                     }
                 }
             }
@@ -1219,8 +1231,9 @@ final class Decoder implements GuestLink.Budget {
         }
     }
 
-    // OP_JPEG_ROWS after its header: the stream's stripe on the lane's charge, the waiting caller handed the stream
-    // at once, then the request kept in the VM until the stream ends. True when the link is in step again.
+    // OP_JPEG_ROWS after its header: the stream's stripe on the lane's charge, the waiting caller handed the stream at
+    // once, then the request kept in the VM until the stream ends. A worker's verdict after the header ends the
+    // request as that verdict. True when the link is in step again.
     private boolean rows(Request r, GuestLink link) throws IOException {
         closeSource(r); // sent whole
         if (!reserve(r.lane, JpegRows.STRIPE_BYTES, FOR_REPLY)) {
@@ -1228,11 +1241,31 @@ final class Decoder implements GuestLink.Budget {
             link.close();
             return false;
         }
-        r.rows = new JpegRows(link, r.answer.width, r.answer.height, r.deadline, mClock);
+        r.rows = new JpegRows(link, r.a, r.b, r.deadline, mClock);
         r.setCharge(new Charge(this, r.lane, JpegRows.STRIPE_BYTES));
-        if (r.finish() && r.rows.await()) return true;
+        boolean ended = r.finish() && r.rows.await();
+        int verdict = r.rows.verdict();
+        if (ended && verdict >= 0) {
+            GuestLink.Answer a = new GuestLink.Answer();
+            a.status = verdict;
+            r.answer = verdict == GuestLink.INVALID ? a : null;
+            r.status = verdict == GuestLink.INVALID ? GuestLink.INVALID : UNAVAILABLE;
+            r.died = verdict == GuestLink.INTERNAL;
+        }
+        if (ended) return true;
         link.close();
         return false;
+    }
+
+    /** As run, for a request admitted to its lane (admit): a stream keeps the admission until it ends. */
+    Request runAdmitted(Request r) {
+        Request done = null;
+        try {
+            done = run(r);
+            return done;
+        } finally {
+            if (done == null || done.rows == null || !done.rows.keepLane(() -> leave(r.lane))) leave(r.lane);
+        }
     }
 
     // --- One user in the VM -----------------------------------------------------------------------------------------
