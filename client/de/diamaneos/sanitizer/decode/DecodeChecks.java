@@ -199,6 +199,7 @@ public final class DecodeChecks {
     public static String check(Frames f, int maxWidth, int maxHeight, int firstFrame, int frameWindow, int frameBand) {
         final String broken = check(f, maxWidth, maxHeight);
         if (broken != null || f.status != IDecodeService.STATUS_OK) return broken;
+        if (firstFrame < 0 || frameBand < 0) return "frame window";
         if (frameWindow == 0) {
             return f.firstFrame == 0 && f.totalFrames == 0 && f.frameHeight == 0 && frameBand == 0 ? null
                     : "frame window";

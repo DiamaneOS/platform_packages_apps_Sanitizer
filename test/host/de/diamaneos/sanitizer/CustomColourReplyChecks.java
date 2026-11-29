@@ -119,7 +119,23 @@ public final class CustomColourReplyChecks {
         finally { link.close(); }
         check(budget.held==0,"no room cleanup");
     }
+    // 2e-3 L2: a straight thumbnail (WebP) is never turned or mirrored: such a reply breaks the protocol here.
+    private static void straightThumbnail(int turn,boolean mirror) {
+        ByteBuffer out=ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+        out.putInt(GuestLink.REPLY_MAGIC).putInt(0).putInt(GuestLink.FORMAT_WEBP).putInt(1).putInt(1)
+                .putInt(turn | (mirror ? GuestLink.MIRRORED : 0)).putInt(4).putInt(2 << 8);
+        out.put(new byte[] {1,2,3,(byte)255}).putInt(GuestLink.END_MAGIC).putInt(0);
+        String name="straight thumbnail turn "+turn+" mirror "+mirror;
+        GuestLink link=new GuestLink(new Wire(out.array()),false);
+        try {
+            GuestLink.Answer answer=call(link,3,2);
+            check(turn==0 && !mirror && answer.status==0,name+" accepted");
+        } catch(IOException expected) { check(turn!=0 || mirror,name+" refused"); }
+        catch(Exception error) { check(false,name+" "+error); }
+        finally { link.close(); }
+    }
     static void run() throws Exception {
+        straightThumbnail(0,false);straightThumbnail(90,false);straightThumbnail(0,true);straightThumbnail(180,true);
         accepts(2,0);accepts(3,0);accepts(6,0);
         for(int storage=0;storage<4;storage++) accepts(7,storage);
         for(int i=0;i<16;i++) for(float invalid:new float[] {Float.NaN,Float.POSITIVE_INFINITY,Float.NEGATIVE_INFINITY,65537.0f,-65537.0f}) {

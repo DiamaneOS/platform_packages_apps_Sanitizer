@@ -325,8 +325,13 @@ final class GuestLink implements Closeable {
         return call(OP_THUMBNAIL, maxWidth, maxHeight, file, len, 0, deadlineMillis);
     }
 
+    /** The pixel formats a thumbnail may ask for (vm/proto.h): plain, wide, straight. */
+    static boolean thumbnailFormatOk(int pixelFormat) {
+        return pixelFormat >= 0 && pixelFormat <= 2;
+    }
+
     Answer thumbnail(Source source, int width, int height, int pixelFormat, long deadline) throws IOException {
-        if (pixelFormat < 0 || pixelFormat > 2) throw new IllegalArgumentException("pixel format");
+        if (!thumbnailFormatOk(pixelFormat)) throw new IllegalArgumentException("pixel format");
         return call(OP_THUMBNAIL, width, height, pixelFormat, 0, 0, source, deadline);
     }
 
@@ -644,6 +649,7 @@ final class GuestLink implements Closeable {
                         checkSize(a.width, a.height, regionOut(arg2, arg4 & 0xffff), regionOut(arg3, arg4 & 0xffff));
                     } else if (op == OP_THUMBNAIL) {
                         checkFormat(a.format);
+                        check((a.pixelFormat & 2) == 0 || (a.extra == 0 && !a.mirrored), "straight geometry");
                         // The box is for the image as shown: turned by 90 or 270 degrees, the stored image fits it
                         // the other way round.
                         boolean turned = a.extra == 90 || a.extra == 270;

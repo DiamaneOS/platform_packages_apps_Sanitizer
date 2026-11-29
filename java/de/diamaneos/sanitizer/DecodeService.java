@@ -588,7 +588,7 @@ public final class DecodeService extends Service {
         Thumbnail t = new Thumbnail();
         if (maxWidth < 1 || maxHeight < 1 || maxWidth > GuestLink.MAX_DIMENSION
                 || maxHeight > GuestLink.MAX_DIMENSION || request == null
-                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0
+                || DecodeChecks.bytesPerPixel(request.pixelFormat) == 0 || !GuestLink.thumbnailFormatOk(request.pixelFormat)
                 || request.gainmapOnly && request.pixelFormat != 0
                 || request.gainmapPreview && (request.gainmapOnly || request.pixelFormat != 0
                         || maxWidth > 64 || maxHeight > 64)) {
