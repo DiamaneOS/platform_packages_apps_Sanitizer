@@ -73,7 +73,7 @@ import java.util.Map;
  * {@link #POISON_MILLIS}, per owner user, when it was alone in the VM, or when it was there at two such ends. Such an
  * end is never counted as a worker's death on the file: only those make a lasting INVALID.
  */
-final class Decoder implements GuestLink.Budget {
+final class Decoder implements GuestLink.Budget, JpegRows.Lane {
     private static final String TAG = "DecoderService";
     private static final String TAG_TIMING = "DecoderTiming";
     // A line per request (lane, queue wait, VM time, status): set on debuggable builds by the application.
@@ -316,7 +316,8 @@ final class Decoder implements GuestLink.Budget {
     private final java.util.TreeSet<Integer> mRunUsers = new java.util.TreeSet<>();
     private int mRunImages;
     private long mRunSince;
-    private boolean mRestart; // a restart is decided: it waits for the requests in the VM
+    private volatile boolean mRestart; // a restart is decided: it waits for the requests in the VM
+    private volatile JpegRows mActiveRows; // the stream currently holding the big lane, woken on contention or restart
     private int mRestartTo = ANY_USER; // the user of the run after it
     private String mRestartKind = "";
     private boolean mSwitching; // a lane thread stops the VM for the restart
@@ -609,7 +610,13 @@ final class Decoder implements GuestLink.Budget {
             if (r.user != ANY_USER) mLastActivity = r.queuedAt;
             mUsers.notifyAll();
         }
+        if (in) wakeActiveRows();
         return in;
+    }
+
+    private void wakeActiveRows() {
+        JpegRows rows = mActiveRows;
+        if (rows != null) rows.wake();
     }
 
     /** One request to the VM, with its answer once done. */
@@ -642,7 +649,8 @@ final class Decoder implements GuestLink.Budget {
         // returns to it (takeCharge), given back here when the caller gave up.
         private Charge mCharge;
         volatile boolean died; // a worker died, or the link broke, on this file
-        volatile JpegRows rows; // OP_JPEG_ROWS: its rows, handed to the caller while this request stays in the VM
+        volatile JpegRows rows; // OP_JPEG_ROWS: its rows, handed to the caller while this request runs or parks
+        boolean turnParked; // set only when this turn parked in rows, cleared on serve and end
 
         Request(int op, int a, int b, byte[] file, int len, long reserved, String lane, boolean userWaiting,
                 long deadline) {
@@ -934,8 +942,11 @@ final class Decoder implements GuestLink.Budget {
         try {
             Request r = take(queue, worker);
             if (r == null) return;
+            r.turnParked = false;
             started = mClock.now();
-            if (r.deadline > started && !r.abandoned()) handle(r, small, worker.attempt);
+            if (r.deadline > started && !r.abandoned() && (r.rows == null || !r.rows.isClosing())) {
+                handle(r, small, worker.attempt);
+            }
         } catch (InterruptedException e) {
             Log.e(TAG, (small ? "small" : "big") + " lane interrupted, it goes on");
         } catch (Throwable t) {
@@ -1002,6 +1013,11 @@ final class Decoder implements GuestLink.Budget {
         }
         synchronized (mUsers) {
             leftTurn(r);
+        }
+        if (r.turnParked) {
+            r.turnParked = false;
+            // Hand cleanup custody to PARKED once the lane and mUsers are clear: false falls through to full end.
+            if (r.rows != null && r.rows.confirmParked()) return;
         }
         try {
             if (r.source != null) r.sentDigest = r.source.sentDigest();
@@ -1120,9 +1136,9 @@ final class Decoder implements GuestLink.Budget {
             // The call's budget starts once the link is up: a slow VM start never eats into the decode's time.
             long budget = mClock.now() + CALL_BUDGET_MILLIS;
             boolean reused = connection.reused;
-            // The big lane's reply ends the input's use: no second attempt follows. A small-lane reply may still send
-            // the request on to the big lane, so its (small) input stays until the request ends.
-            link.setBudget(this, r.lane, small ? null : () -> releaseInput(r));
+            // The big lane's reply ends the input's use for one-shot requests. A small-lane reply may send the
+            // request on, and OP_JPEG_ROWS may resume after a park, so their input stays until the request ends.
+            link.setBudget(this, r.lane, small || r.op == GuestLink.OP_JPEG_ROWS ? null : () -> releaseInput(r));
             try {
                 LifecycleFaults.at("send");
                 GuestLink.Answer a = call(link, r, budget);
@@ -1231,30 +1247,87 @@ final class Decoder implements GuestLink.Budget {
         }
     }
 
-    // OP_JPEG_ROWS after its header: the stream's stripe on the lane's charge, the waiting caller handed the stream at
-    // once, then the request kept in the VM until the stream ends. A worker's verdict after the header ends the
-    // request as that verdict. True when the link is in step again.
+    // OP_JPEG_ROWS after its header: on the first turn the stream's stripe on the lane's charge and the waiting caller
+    // handed the stream at once, then the lane held while the stream is read. A worker's verdict after the header
+    // ends the request as that verdict. True when the link is in step again.
     private boolean rows(Request r, GuestLink link) throws IOException {
-        closeSource(r); // sent whole
-        if (!reserve(r.lane, JpegRows.STRIPE_BYTES, FOR_REPLY)) {
+        boolean first = r.rows == null;
+        if (first && !reserve(r.lane, JpegRows.STRIPE_BYTES, FOR_REPLY)) {
             r.status = NO_ROOM;
             link.close();
             return false;
         }
-        r.rows = new JpegRows(link, r.a, r.b, r.deadline, mClock);
-        r.setCharge(new Charge(this, r.lane, JpegRows.STRIPE_BYTES));
-        boolean ended = r.finish() && r.rows.await();
+        if (first) {
+            r.rows = new JpegRows(this, r, r.a, r.b, r.deadline, mClock);
+            r.setCharge(new Charge(this, r.lane, JpegRows.STRIPE_BYTES));
+        }
+        JpegRows.Turn turn;
+        if (!r.rows.attach(link, r.c)) {
+            turn = JpegRows.Turn.ENDED;
+        } else if (first && !r.finish()) {
+            r.rows.abortOnLane();
+            turn = JpegRows.Turn.ENDED;
+        } else {
+            mActiveRows = r.rows;
+            try {
+                turn = r.rows.await();
+            } finally {
+                mActiveRows = null;
+            }
+        }
         int verdict = r.rows.verdict();
-        if (ended && verdict >= 0) {
+        if (turn == JpegRows.Turn.DONE && verdict >= 0) {
             GuestLink.Answer a = new GuestLink.Answer();
             a.status = verdict;
             r.answer = verdict == GuestLink.INVALID ? a : null;
             r.status = verdict == GuestLink.INVALID ? GuestLink.INVALID : UNAVAILABLE;
             r.died = verdict == GuestLink.INTERNAL;
         }
-        if (ended) return true;
+        if (turn == JpegRows.Turn.DONE) return true;
+        if (turn == JpegRows.Turn.PARKED) r.turnParked = true;
         link.close();
         return false;
+    }
+
+    @Override
+    public boolean wanted() {
+        if (mScheduler.size() > 0) return true;
+        int vmUser;
+        boolean vmHeld;
+        synchronized (mUsers) {
+            vmUser = mVmUser;
+            vmHeld = mVmHeld;
+        }
+        if (!vmHeld) return false;
+        long now = mClock.now();
+        for (Scheduler.Job j : mSmall.queued()) {
+            if (j.user != ANY_USER && j.user != vmUser && j.deadline > now) return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean restarting() {
+        return mRestart;
+    }
+
+    @Override
+    public boolean resume(Request r, int firstRow) {
+        if (r.source != null) r.source.rewind();
+        r.c = firstRow;
+        r.seq = 0;
+        r.status = UNAVAILABLE;
+        r.answer = null;
+        return offer(mScheduler, r);
+    }
+
+    @Override
+    public void endParked(Request r) {
+        try {
+            closeSource(r);
+        } finally {
+            releaseInput(r);
+        }
     }
 
     /** As run, for a request admitted to its lane (admit): a stream keeps the admission until it ends. */
@@ -1746,6 +1819,7 @@ final class Decoder implements GuestLink.Budget {
     // nobody's).
     private void startRestart(int to, int forUser, String kind, String why, long now) {
         mRestart = true;
+        wakeActiveRows();
         mVm.switching(mVm.generation());
         mRestartTo = to;
         mRestartKind = kind;

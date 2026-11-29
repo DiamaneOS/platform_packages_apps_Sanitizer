@@ -364,6 +364,11 @@ final class GuestLink implements Closeable {
                 && (long) width * height <= MAX_ROWS_PIXELS;
     }
 
+    /** OP_JPEG_ROWS runs only for user-waiting requests so background work never holds a stream deadline. */
+    static boolean rowsPriorityOk(int priority) {
+        return priority == 0;
+    }
+
     /** Independent gain pixels for the requested stored-base geometry. */
     Answer gainmap(byte[] file, int len, int width, int height, long deadline) throws IOException {
         if (width < 1 || height < 1 || width > MAX_DIMENSION || height > MAX_DIMENSION

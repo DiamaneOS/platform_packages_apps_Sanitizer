@@ -626,7 +626,8 @@ public final class DecodeService extends Service {
         Thumbnail t = new Thumbnail();
         t.status = IDecodeService.STATUS_INVALID;
         if (left != 0 || top != 0 || sample != 1 || !GuestLink.rowsSizeOk(width, height)
-                || (long) width * height <= GuestLink.MAX_PIXELS || request.pixelFormat != 0 || request.gainmapOnly
+                || (long) width * height <= GuestLink.MAX_PIXELS || request.pixelFormat != 0
+                || !GuestLink.rowsPriorityOk(request.priority) || request.gainmapOnly
                 || request.gainmapPreview) {
             return t;
         }
@@ -646,7 +647,11 @@ public final class DecodeService extends Service {
             kept.rows = rows;
             t.handle = mHandles.add(kept, r);
             if (t.handle == 0) t.status = IDecodeService.STATUS_NO_ROOM;
-            else mExpiry.postDelayed(mExpireTask, IDecodeService.HANDLE_TIMEOUT_MILLIS + 100);
+            else {
+                long leftMillis = Math.min(IDecodeService.HANDLE_TIMEOUT_MILLIS,
+                        Math.max(1, rows.deadline() - SystemClock.uptimeMillis()));
+                mExpiry.postDelayed(mExpireTask, leftMillis + 100);
+            }
             return t;
         } finally {
             r.releaseCharge();

@@ -92,7 +92,8 @@ final class Handles {
         do {
             handle = mRandom.nextLong();
         } while (handle == 0 || mHandles.containsKey(handle));
-        h.mExpires = mClock.now() + mTimeoutMillis;
+        long expires = mClock.now() + mTimeoutMillis;
+        h.mExpires = h.rows != null ? Math.min(expires, h.rows.deadline()) : expires;
         try {
             Runnable insert = sInsertForTest;
             if (insert != null) insert.run();
