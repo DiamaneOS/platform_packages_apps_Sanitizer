@@ -625,9 +625,8 @@ public final class DecodeService extends Service {
             int owner) {
         Thumbnail t = new Thumbnail();
         t.status = IDecodeService.STATUS_INVALID;
-        if (left != 0 || top != 0 || sample != 1 || width < 1 || height < 1 || width > GuestLink.MAX_DIMENSION
-                || height > GuestLink.MAX_DIMENSION || (long) width * height <= GuestLink.MAX_PIXELS
-                || 4L * width * height > Integer.MAX_VALUE || request.pixelFormat != 0 || request.gainmapOnly
+        if (left != 0 || top != 0 || sample != 1 || !GuestLink.rowsSizeOk(width, height)
+                || (long) width * height <= GuestLink.MAX_PIXELS || request.pixelFormat != 0 || request.gainmapOnly
                 || request.gainmapPreview) {
             return t;
         }

@@ -91,6 +91,7 @@ constexpr uint32_t kMaxInputBytes = 256u << 20;
 constexpr uint32_t kMaxBufferedBytes = 32u << 20;
 constexpr uint32_t kMaxDimension = 65535;
 constexpr uint32_t kMaxPixels = 8u << 20;
+constexpr uint64_t kMaxRowsPixels = 100u << 20;  // kOpJpegRows: more than any caller can hold (DecodeMemory)
 
 // An animation's frames (kOpFrames): Reply.width x height is every frame's size, Reply.extra the number of frames, at
 // most kMaxFrames, and the payload is the loop count (4 bytes, 0: forever), then per frame its duration in
@@ -201,14 +202,22 @@ constexpr bool pixel_request_ok(const Request& request) {
            (request.op != kOpGainmap || (request.arg2 == 0 && request.arg3 == 0 && request.arg4 == 0)) &&
            (request.op != kOpGainRegion || request_pixel_format(request) == 0) &&
            // JPEG rows: the stored size arg0 x arg1 of a baseline 8-bit JPEG with only JFIF and ICC metadata, opaque
-           // RGBA in order, else UNSUPPORTED before any pixel. A payload that fits a signed 32-bit length.
+           // RGBA in order, else UNSUPPORTED before any pixel. At most kMaxRowsPixels pixels, so the payload with a
+           // colour description in front fits a signed 32-bit length and a worker's zero tail stays short to drain.
            (request.op != kOpJpegRows || (request.arg2 == 0 && request.arg3 == 0 && request.arg4 == 0 &&
                 request.arg0 >= 1 && request.arg1 >= 1 && request.arg0 <= kMaxDimension && request.arg1 <= kMaxDimension &&
-                static_cast<uint64_t>(request.arg0) * request.arg1 * 4 <= 0x7fffffffu)) &&
+                static_cast<uint64_t>(request.arg0) * request.arg1 <= kMaxRowsPixels)) &&
            (request.op != kOpFrames || (request.arg2 < kMaxTimelineFrames && request.arg3 <= kMaxFrames &&
                                         (request.arg3 != 0 || (request.arg2 == 0 && request.arg4 == 0)) &&
                                         (request.arg4 == 0 || (request.arg3 == 1 && request.arg4 <= kMaxDimension))));
 }
+
+// JPEG rows near the 32-bit payload limit and at the pixel cap.
+static_assert(pixel_request_ok({0, kOpJpegRows, 8160, 6144, 0, 0, 0, 0}), "rows request that fits");
+static_assert(pixel_request_ok({0, kOpJpegRows, 10240, 10240, 0, 0, 0, 0}), "rows request at the cap");
+static_assert(!pixel_request_ok({0, kOpJpegRows, 10240, 10241, 0, 0, 0, 0}), "rows request past the cap");
+static_assert(!pixel_request_ok({0, kOpJpegRows, 9616, 55831, 0, 0, 0, 0}), "rows payload beyond 32 bits");
+static_assert(!pixel_request_ok({0, kOpJpegRows, 23015, 23327, 0, 0, 0, 0}), "rows payload beyond 32 bits");
 
 constexpr bool bit_depth_ok(uint32_t depth) {
     return depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 10 || depth == 12 || depth == 16;

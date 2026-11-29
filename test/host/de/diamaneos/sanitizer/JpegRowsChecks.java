@@ -445,6 +445,12 @@ final class JpegRowsChecks {
             check(run.freed(), "no room leaves nothing held");
         }
 
+        // The size rule, as vm/proto.h: at most 100 Mi pixels, so the payload with a colour description fits 31 bits.
+        check(GuestLink.rowsSizeOk(8160, 6144) && GuestLink.rowsSizeOk(10240, 10240)
+                && !GuestLink.rowsSizeOk(10240, 10241) && !GuestLink.rowsSizeOk(9616, 55831)
+                && !GuestLink.rowsSizeOk(23015, 23327) && !GuestLink.rowsSizeOk(0, 100)
+                && !GuestLink.rowsSizeOk(65536, 1), "a stream is at most 100 Mi pixels");
+
         // Never cached: the same image of the same user twice is two VM requests. A caller holds at most
         // Handles.PER_CALLER streams.
         {

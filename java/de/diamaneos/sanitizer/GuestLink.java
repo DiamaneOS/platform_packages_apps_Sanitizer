@@ -118,6 +118,7 @@ final class GuestLink implements Closeable {
     static final int MAX_BUFFERED_BYTES = 32 << 20;
     static final int MAX_DIMENSION = 65535;
     static final int MAX_PIXELS = 8 << 20;
+    static final long MAX_ROWS_PIXELS = 100L << 20; // OP_JPEG_ROWS: more than any caller can hold
     static final int WIDE_PIXELS = 0x100;
     static final int STRAIGHT_PIXELS = 0x200;
     static final int PROBE_METADATA = 1 << 17;
@@ -349,6 +350,12 @@ final class GuestLink implements Closeable {
                 && left < MAX_DIMENSION && top < MAX_DIMENSION && width <= MAX_DIMENSION - left
                 && height <= MAX_DIMENSION - top
                 && (long) regionOut(width, sample) * regionOut(height, sample) <= MAX_PIXELS;
+    }
+
+    /** The size rule of vm/proto.h for OP_JPEG_ROWS: at most MAX_ROWS_PIXELS, so its payload fits a signed length. */
+    static boolean rowsSizeOk(int width, int height) {
+        return width >= 1 && height >= 1 && width <= MAX_DIMENSION && height <= MAX_DIMENSION
+                && (long) width * height <= MAX_ROWS_PIXELS;
     }
 
     /** Independent gain pixels for the requested stored-base geometry. */
