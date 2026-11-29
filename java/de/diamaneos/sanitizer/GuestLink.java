@@ -613,9 +613,10 @@ final class GuestLink implements Closeable {
                     check(payload == 0, "probe payload");
                     break;
                 case OP_JPEG_ROWS:
-                    // Exactly the stored size asked, never turned, plain RGBA: the caller reads the pixels next.
-                    check(!mSmall && a.format == FORMAT_JPEG && a.width == arg0 && a.height == arg1 && a.extra == 0
-                            && a.pixelFormat == 0 && (payload & 0xffffffffL) == 4L * arg0 * arg1, "JPEG rows");
+                    // The stored width, the rows from arg2 on, never turned, plain RGBA: the caller reads them next.
+                    check(!mSmall && a.format == FORMAT_JPEG && a.width == arg0 && arg2 >= 0 && arg2 < arg1
+                            && a.height == arg1 - arg2 && a.extra == 0 && a.pixelFormat == 0
+                            && (payload & 0xffffffffL) == 4L * arg0 * a.height, "JPEG rows");
                     a.rows = true;
                     return a;
                 case OP_THUMBNAIL:

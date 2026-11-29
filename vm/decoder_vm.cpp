@@ -1213,7 +1213,8 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
     bool inverted = cinfo.saw_Adobe_marker;
     if (gJpegRows && (cmyk || jpeg_has_multiple_scans(&cinfo) || in->fd >= 0 || err.sourceError != 0 ||
                       (cinfo.num_components != 1 && cinfo.num_components != 3) || cinfo.image_width != gRegion.width ||
-                      cinfo.image_height != gRegion.height || !jpeg_plain_header(in->pre, in->preLen, iccValidated))) {
+                      cinfo.image_height != gRegion.top + gRegion.height ||
+                      !jpeg_plain_header(in->pre, in->preLen, iccValidated))) {
         gOutcome.unsupported = true;
         jpeg_destroy_decompress(&cinfo);
         return false;
@@ -1301,7 +1302,17 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
             return false;
         }
         gRegion.colBase = xoff;
-        if (gRegion.y0 > 0 && jpeg_skip_scanlines(&cinfo, gRegion.y0) != gRegion.y0) {
+        if (gJpegRows && gRegion.y0 > 0) {
+            // Rewind one MCU row before skipping so fancy vertical upsampling has the same context as a full pass.
+            const JDIMENSION mcuH =
+                    std::max<JDIMENSION>(1, static_cast<JDIMENSION>(cinfo.max_v_samp_factor) * DCTSIZE);
+            const JDIMENSION skip = gRegion.y0 >= mcuH ? ((gRegion.y0 / mcuH) - 1) * mcuH : 0;
+            if (skip > 0 && jpeg_skip_scanlines(&cinfo, skip) != skip) {
+                scaler_free(&scaler);
+                jpeg_destroy_decompress(&cinfo);
+                return false;
+            }
+        } else if (gRegion.y0 > 0 && jpeg_skip_scanlines(&cinfo, gRegion.y0) != gRegion.y0) {
             scaler_free(&scaler);
             jpeg_destroy_decompress(&cinfo);
             return false;
@@ -1314,6 +1325,14 @@ bool decode_jpeg_src(Src* in, uint32_t maxW, uint32_t maxH, Sink* sink, bool hea
     }
     JSAMPARRAY row = (*cinfo.mem->alloc_sarray)(reinterpret_cast<j_common_ptr>(&cinfo), JPOOL_IMAGE,
                                                cinfo.output_width * 4, 1);
+    while (gJpegRows && cinfo.output_scanline < gRegion.y0) {
+        if (jpeg_read_scanlines(&cinfo, row, 1) != 1) {
+            scaler_free(&scaler);
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
+        gRegion.next = cinfo.output_scanline;
+    }
     while (cinfo.output_scanline < cinfo.output_height && !region_done()) {
         if (jpeg_read_scanlines(&cinfo, row, 1) != 1) {
             scaler_free(&scaler);
@@ -1966,8 +1985,9 @@ constexpr size_t kPrefixBytes = 1u << 20;
                                        baseHeight, &sink) ? complete() : failed());
     }
     if (rq.op == kOpJpegRows) {
-        // Every row once: a region of the whole image at sample 1, of the plain baseline JPEG decode_jpeg_src checks.
-        gRegion = {true, 0, 0, rq.arg0, rq.arg1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+        // Every row from arg2 on once: a region of the whole width at sample 1, of the plain baseline JPEG checked
+        // in decode_jpeg_src.
+        gRegion = {true, 0, rq.arg2, rq.arg0, rq.arg1 - rq.arg2, 1, 0, 0, 0, 0, 0, 0, 0, 0};
         gJpegRows = true;
         gOutcome.unsupported = format != kFormatJpeg;
         uint32_t w, h;
@@ -2698,11 +2718,11 @@ bool serve_worker(int c, const Request& rq, uint32_t format, bool hook, Worker* 
         // A region: at most the reply size its request allows, never turned, no gain map.
         box = tw <= region_out(rq.arg2, request_sample(rq)) && th <= region_out(rq.arg3, request_sample(rq)) && turn == 0 && gw == 0;
     }
-    const bool rows = rq.op == kOpJpegRows;  // exactly the stored size asked, opaque, any number of pixels
-    if (rows) box = tw == rq.arg0 && th == rq.arg1 && turn == 0 && gw == 0 && format == kFormatJpeg;
+    const bool rows = rq.op == kOpJpegRows;  // the stored width, the rows from arg2 on, opaque, any number of pixels
+    if (rows) box = tw == rq.arg0 && th == rq.arg1 - rq.arg2 && turn == 0 && gw == 0 && format == kFormatJpeg;
     // The small lane's worker decodes at most kSmallPixels (larger sources go on to the big lane): a larger reply from
     // it is refused here, so the host never meets it.
-    uint64_t maxPixels = rows ? static_cast<uint64_t>(rq.arg0) * rq.arg1
+    uint64_t maxPixels = rows ? static_cast<uint64_t>(rq.arg0) * (rq.arg1 - rq.arg2)
                               : std::min(gSmallLane ? kSmallPixels : kMaxPixels, wide ? kMaxPixels / 2 : kMaxPixels);
     if (memcmp(hdr, "DSR4", 4) != 0 || tw == 0 || th == 0 || static_cast<uint64_t>(tw) * th > maxPixels || !box ||
         (rot != 0 && rot != 180 && !turned) || (cs & ~(kWidePixels | kStraightPixels | 15u)) != 0 || !color_space_ok(cs & ~(kWidePixels | kStraightPixels)) ||
