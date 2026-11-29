@@ -1865,6 +1865,17 @@ bool decode_plan(const File* f, Plan* plan, uint32_t maxW, uint32_t maxH, Sink* 
     AvifPackedPlanes packed;
     Nclx packedColor = {};
     for (uint32_t ty = 0; ty < c.rows; ty++) {
+        if (ty > 0 && c.codec == kHevc && gRegion.on) {
+            // A HEVC grid tile stands alone: a tile row whose rows the region discards is neither decoded nor
+            // converted, the rows counted as the loop below counts them.
+            const uint32_t first = std::max(ty * c.tileH, cr.y);
+            const uint32_t last = std::min(std::min(ty * c.tileH + c.tileH, c.outH), cr.y + cr.h);
+            const uint32_t rows = last > first ? last - first : 0;
+            if (gRegion.next + rows <= gRegion.y0 || gRegion.next >= gRegion.y0 + gRegion.h) {
+                gRegion.next += rows;
+                continue;
+            }
+        }
         for (uint32_t tx = 0; tx < c.cols; tx++) {
             uint32_t index = ty * c.cols + tx;
             if (!decode_tile(f, c, &dc, index, tx, &pics[tx])) return false;
