@@ -134,6 +134,28 @@ public final class CustomColourReplyChecks {
             float[] values=description();values[index]=-1;
             refuses("invalid transfer "+index,reply(7,0,values,0));
         }
+        // A matrix ColorSpace.Rgb cannot build (it divides by zero) breaks the protocol, and every real one is kept. The
+        // same matrices are in vm/color_description_test.cpp.
+        float[][] unusable={{1,1,0,2,2,1,0,1,1},{1,0,0,0,1,0,0.1f,0,1},{0.5f,0.5f,0,0.5f,0.5f,0,-1,-1,0.1f},
+                {0.1f,0.2f,0.3f,0.1f,0.2f,0.3f,0.1f,0.2f,0.31f},{1e-30f,2e-30f,3e-30f,0.4f,0.5f,0.6f,0.7f,0.8f,0.9f}};
+        float[][] usable={{0.4360747f,0.2225045f,0.0139322f,0.3850649f,0.7168786f,0.0971045f,0.1430804f,0.0606169f,0.7141733f},
+                {0.7977f,0.2880f,0,0.1352f,0.7119f,0,0.0313f,0.0001f,0.8249f},
+                {0.6734f,0.2790f,-0.0019f,0.1656f,0.6753f,0.0300f,0.1251f,0.0456f,0.7969f},
+                {0.67224f,0.31111f,0.01947f,0.20528f,0.62567f,0.06087f,0.14919f,0.06322f,0.74457f}};
+        for(int i=0;i<unusable.length;i++) {
+            float[] values=description();System.arraycopy(unusable[i],0,values,0,9);
+            check(!de.diamaneos.sanitizer.decode.DecodeChecks.isColorDescription(values),"unusable matrix "+i+" is no description");
+            refuses("unusable matrix "+i,reply(7,0,values,0));
+        }
+        for(int i=0;i<usable.length;i++) {
+            float[] values=description();System.arraycopy(usable[i],0,values,0,9);
+            check(de.diamaneos.sanitizer.decode.DecodeChecks.isColorDescription(values),"usable matrix "+i+" is a description");
+            Budget budget=new Budget();
+            GuestLink link=new GuestLink(new Wire(reply(7,0,values,0)),false);link.setBudget(budget,"colour");
+            try { GuestLink.Answer answer=call(link,7,0);check(answer.status==0 && answer.colorSpace==8,"usable matrix "+i+" kept");
+                budget.release("colour",answer.reserved); }
+            catch(Exception error) { check(false,"usable matrix "+i+" "+error); } finally { link.close(); }
+        }
         noRoom(2,1);noRoom(3,1);noRoom(3,2);noRoom(6,1);noRoom(6,2);noRoom(7,1);noRoom(7,2);
         Budget budget=new Budget();GuestLink link=new GuestLink(new Wire(reply(7,0,description(),3)),false);
         link.setBudget(budget,"colour");

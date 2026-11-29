@@ -16,6 +16,7 @@
 
 package de.diamaneos.sanitizer;
 
+import de.diamaneos.sanitizer.decode.DecodeChecks;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -573,7 +574,7 @@ final class GuestLink implements Closeable {
                 ByteBuffer encoded = readExact(64, deadline);
                 float[] description = new float[16];
                 for (int i=0; i<16; ++i) description[i] = encoded.getFloat();
-                check(isColorDescription(description), "colour description");
+                check(DecodeChecks.isColorDescription(description), "colour description");
                 a.colorDescription = description;
                 payload -= 64;
             }
@@ -831,24 +832,6 @@ final class GuestLink implements Closeable {
             mTimedOut = e instanceof java.io.InterruptedIOException;
             throw e instanceof IOException ? (IOException) e : new ProtocolException(e.toString());
         }
-    }
-
-    /**
-     * The gain block into a, checked against the base and the gain part's length (block and map). Null when it holds,
-     * else what it broke.
-     */
-    private static boolean isColorDescription(float[] p) {
-        if (p == null || p.length != 16) return false;
-        for (float value : p) if (!Float.isFinite(value) || Math.abs(value) > 65536.0f) return false;
-        final double det = (double)p[0] * ((double)p[4]*p[8] - (double)p[7]*p[5])
-                - (double)p[3] * ((double)p[1]*p[8] - (double)p[7]*p[2])
-                + (double)p[6] * ((double)p[1]*p[5] - (double)p[4]*p[2]);
-        if (!Double.isFinite(det) || Math.abs(det) < 1e-12) return false;
-        for (int i=0; i<9; i+=3) if (Math.abs((double)p[i]+p[i+1]+p[i+2]) < 1e-12) return false;
-        final double a=p[9], c=p[11], d=p[12], g=p[15];
-        return d >= 0 && d <= 1.00000011920928955078125 && a >= 0 && c >= 0 && g >= 0
-                && !(d == 0 && (a == 0 || g == 0)) && !(d >= 1 && c == 0)
-                && !((a == 0 || g == 0) && c == 0) && p[9]*p[12]+p[10] >= 0;
     }
 
     private static int halfWord(byte[] pixels, int at) {

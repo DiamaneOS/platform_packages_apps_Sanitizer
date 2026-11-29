@@ -249,6 +249,19 @@ cc_test_host {
     auto_gen_config: false,
 }
 
+// Test only: the colour description rule (vm/color_description.h) on the build machine.
+cc_test_host {
+    name: "decoder_vm_color_test",
+    srcs: ["vm/color_description_test.cpp"],
+    local_include_dirs: ["vm"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    gtest: false,
+    auto_gen_config: false,
+}
+
 // The initramfs: /init and the empty directories it mounts on. Fixed owner, times and inode numbers, so the same
 // program always gives the same bytes and the same signature. The virtualization APEX takes it with the DiamaneOS
 // guest kernel as etc/decoder_vm_initrd.img and etc/fs/decoder_vm_kernel, so release signing signs both again with

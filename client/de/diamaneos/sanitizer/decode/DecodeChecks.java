@@ -282,7 +282,75 @@ public final class DecodeChecks {
         final double a=p[9], c=p[11], d=p[12], g=p[15];
         return d >= 0 && d <= 1.00000011920928955078125 && a >= 0 && c >= 0 && g >= 0
                 && !(d == 0 && (a == 0 || g == 0)) && !(d >= 1 && c == 0)
-                && !((a == 0 || g == 0) && c == 0) && p[9]*p[12]+p[10] >= 0;
+                && !((a == 0 || g == 0) && c == 0) && p[9]*p[12]+p[10] >= 0 && rgbMathFinite(p);
+    }
+
+    // The float arithmetic of android.graphics.ColorSpace.Rgb(name, toXYZ, transfer) for a matrix to XYZ: primaries, white
+    // point, the matrix rebuilt from them, its inverse and the adaptation to D50 (computePrimaries, computeWhitePoint,
+    // computeXYZMatrix, inverse3x3, adaptToIlluminantD50). Whether every number stays finite, as it has to, else the
+    // constructor divides by zero (a primary on the x axis, two primaries of one X:Y ratio, a white point of no light).
+    // The same steps, in the same float order, as vm/color_description.h.
+    static boolean rgbMathFinite(float[] p) {
+        final float rs = p[0] + p[1] + p[2], gs = p[3] + p[4] + p[5], bs = p[6] + p[7] + p[8];
+        final float w0 = p[0] + p[3] + p[6], w1 = p[1] + p[4] + p[7], w2 = p[2] + p[5] + p[8];
+        final float ws = w0 + w1 + w2;
+        final float wx = w0 / ws, wy = w1 / ws;
+        final float[] t;
+        if (p[1] == 0 && p[2] == 0 && p[3] == 0 && p[5] == 0 && p[6] == 0 && p[7] == 0) {
+            t = p;
+        } else {
+            final float rx = p[0] / rs, ry = p[1] / rs, gx = p[3] / gs, gy = p[4] / gs, bx = p[6] / bs, by = p[7] / bs;
+            final float oneRxRy = (1 - rx) / ry, oneGxGy = (1 - gx) / gy, oneBxBy = (1 - bx) / by;
+            final float oneWxWy = (1 - wx) / wy;
+            final float rxRy = rx / ry, gxGy = gx / gy, bxBy = bx / by, wxWy = wx / wy;
+            final float bY = ((oneWxWy - oneRxRy) * (gxGy - rxRy) - (wxWy - rxRy) * (oneGxGy - oneRxRy))
+                    / ((oneBxBy - oneRxRy) * (gxGy - rxRy) - (bxBy - rxRy) * (oneGxGy - oneRxRy));
+            final float gY = (wxWy - rxRy - bY * (bxBy - rxRy)) / (gxGy - rxRy);
+            final float rY = 1 - gY - bY;
+            final float rYRy = rY / ry, gYGy = gY / gy, bYBy = bY / by;
+            t = new float[] {rYRy * rx, rY, rYRy * (1 - rx - ry), gYGy * gx, gY, gYGy * (1 - gx - gy),
+                    bYBy * bx, bY, bYBy * (1 - bx - by)};
+        }
+        if (!allFinite(t) || !allFinite(inverse3x3(t))) return false;
+        if (compare(wx, 0.34567f) && compare(wy, 0.35850f)) return true; // already D50: no adaptation
+        final float[] bradford = {0.8951f, -0.7502f, 0.0389f, 0.2664f, 1.7135f, -0.0685f, -0.1614f, 0.0367f, 1.0296f};
+        final float[] src = lms(bradford, wx / wy, 1.0f, (1 - wx - wy) / wy);
+        final float[] dst = lms(bradford, 0.34567f / 0.35850f, 1.0f, (1 - 0.34567f - 0.35850f) / 0.35850f);
+        final float[] ratio = {dst[0] / src[0], dst[1] / src[1], dst[2] / src[2]};
+        final float[] diag = {ratio[0] * bradford[0], ratio[1] * bradford[1], ratio[2] * bradford[2],
+                ratio[0] * bradford[3], ratio[1] * bradford[4], ratio[2] * bradford[5],
+                ratio[0] * bradford[6], ratio[1] * bradford[7], ratio[2] * bradford[8]};
+        return allFinite(mul3x3(mul3x3(inverse3x3(bradford), diag), t));
+    }
+
+    private static boolean compare(float a, float b) {
+        return Float.compare(a, b) == 0 || Math.abs(a - b) <= 1e-3f;
+    }
+
+    private static boolean allFinite(float[] m) {
+        for (float v : m) if (!Float.isFinite(v)) return false;
+        return true;
+    }
+
+    private static float[] lms(float[] m, float x, float y, float z) {
+        return new float[] {m[0] * x + m[3] * y + m[6] * z, m[1] * x + m[4] * y + m[7] * z, m[2] * x + m[5] * y + m[8] * z};
+    }
+
+    private static float[] inverse3x3(float[] m) {
+        final float a = m[0], b = m[3], c = m[6], d = m[1], e = m[4], f = m[7], g = m[2], h = m[5], i = m[8];
+        final float aa = e * i - f * h, bb = f * g - d * i, cc = d * h - e * g;
+        final float det = a * aa + b * bb + c * cc;
+        return new float[] {aa / det, bb / det, cc / det, (c * h - b * i) / det, (a * i - c * g) / det,
+                (b * g - a * h) / det, (b * f - c * e) / det, (c * d - a * f) / det, (a * e - b * d) / det};
+    }
+
+    private static float[] mul3x3(float[] l, float[] r) {
+        return new float[] {
+                l[0] * r[0] + l[3] * r[1] + l[6] * r[2], l[1] * r[0] + l[4] * r[1] + l[7] * r[2],
+                l[2] * r[0] + l[5] * r[1] + l[8] * r[2], l[0] * r[3] + l[3] * r[4] + l[6] * r[5],
+                l[1] * r[3] + l[4] * r[4] + l[7] * r[5], l[2] * r[3] + l[5] * r[4] + l[8] * r[5],
+                l[0] * r[6] + l[3] * r[7] + l[6] * r[8], l[1] * r[6] + l[4] * r[7] + l[7] * r[8],
+                l[2] * r[6] + l[5] * r[7] + l[8] * r[8]};
     }
 
     /** Build only from checked scalar values produced inside the VM. */
