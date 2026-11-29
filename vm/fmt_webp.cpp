@@ -291,6 +291,7 @@ bool decode_webp(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH,
         return false;
     }
     if (headerOnly) {
+        webp_colour(data, size);  // the file's own colour space, as the decode reports it
         *outW = static_cast<uint32_t>(f.width);
         *outH = static_cast<uint32_t>(f.height);
         gOutcome.animated = f.has_animation != 0;
