@@ -55,8 +55,8 @@
 // libhevc's arm64 assembly has no BTI landing pads. Its ARMv8 function table (ihevcd_function_selector_av8.c) is the
 // only thing that refers to it, so defining the table's setup here keeps the table and all the assembly out of the
 // link, and the program keeps BTI. Every arm64 processor choice gets the C routines.
-extern "C" void ihevcd_init_function_ptr_noneon(void* codec);
-extern "C" void ihevcd_init_function_ptr_av8(void* codec) { ihevcd_init_function_ptr_noneon(codec); }
+extern "C" void ihevcd_init_function_ptr_generic(void* selector);
+extern "C" void ihevcd_init_function_ptr_av8(void* selector) { ihevcd_init_function_ptr_generic(selector); }
 #endif
 
 namespace decoder {
