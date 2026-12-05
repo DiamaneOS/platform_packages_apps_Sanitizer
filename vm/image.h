@@ -264,6 +264,10 @@ bool decode_webp(const uint8_t*, size_t, uint32_t, uint32_t, Sink*, bool, uint32
 bool decode_ico(const uint8_t*, size_t, uint32_t, uint32_t, Sink*, bool, uint32_t*, uint32_t*);    // fmt_ico.cpp
 bool decode_heif(const uint8_t*, size_t, uint32_t, uint32_t, Sink*, bool, uint32_t*, uint32_t*);   // fmt_heif.cpp
 bool decode_dng(const uint8_t*, size_t, uint32_t, uint32_t, Sink*, bool, uint32_t*, uint32_t*);    // fmt_dng.cpp
+// Whether a raw file is shown turned as its orientation asks. Skia turns only the JPEG preview piex finds (SkRawCodec
+// hands piex's orientation to its JPEG codec): a DNG the DNG SDK develops keeps its stored orientation, as SkRawCodec's
+// own origin is the default (top left).
+bool dng_turned(const uint8_t* data, size_t size);  // fmt_dng.cpp
 // A DNG without a JPEG preview, developed by the DNG SDK as Skia's SkRawCodec does (fmt_dng_sdk.cpp, the one file of
 // the program built with C++ exceptions, which the SDK throws). headerOnly: the size of the image it renders.
 bool decode_dng_sdk(const uint8_t*, size_t, uint32_t, uint32_t, Sink*, bool, uint32_t*, uint32_t*);

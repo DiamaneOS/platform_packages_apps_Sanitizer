@@ -52,29 +52,43 @@ bool tiff_header(const uint8_t* data, size_t size) {
     return false;
 }
 
+// The JPEG preview piex finds in a raw file, as SkRawCodec looks for it: 1 when there is one (in *preview), 0 when there
+// is none, -1 for a raw file piex finds broken.
+int find_jpeg_preview(Stream* stream, piex::PreviewImageData* preview) {
+    if (!piex::IsRaw(stream)) return 0;
+    piex::Error err = piex::GetPreviewImageData(stream, preview);
+    if (err == piex::kFail) return -1;
+    const piex::Image& img = preview->preview;
+    return err == piex::kOk && img.length > 0 && img.format == piex::Image::kJpegCompressed ? 1 : 0;
+}
+
 }  // namespace
 
 bool decode_dng(const uint8_t* data, size_t size, uint32_t maxW, uint32_t maxH, Sink* sink, bool headerOnly,
                 uint32_t* outW, uint32_t* outH) {
     Stream stream(data, size);
-    if (piex::IsRaw(&stream)) {
-        piex::PreviewImageData preview;
-        piex::Error err = piex::GetPreviewImageData(&stream, &preview);
-        if (err == piex::kFail) return false;  // a raw file piex finds broken: INVALID, as Skia
+    piex::PreviewImageData preview;
+    const int found = find_jpeg_preview(&stream, &preview);
+    if (found < 0) return false;  // a raw file piex finds broken: INVALID, as Skia
+    if (found > 0) {
         const piex::Image& img = preview.preview;
-        if (err == piex::kOk && img.length > 0 && img.format == piex::Image::kJpegCompressed) {
-            if (img.offset > size || img.length > size - img.offset) return false;
-            // The largest JPEG preview is the image: its own size, never the sensor's.
-            gOutcome.jpegPreview = true;
-            if (preview.color_space == piex::PreviewImageData::kAdobeRgb) color_adobe_rgb();
-            return decode_jpeg(data + img.offset, img.length, maxW, maxH, sink, headerOnly, outW, outH);
-        }
+        if (img.offset > size || img.length > size - img.offset) return false;
+        // The largest JPEG preview is the image: its own size, never the sensor's.
+        gOutcome.jpegPreview = true;
+        if (preview.color_space == piex::PreviewImageData::kAdobeRgb) color_adobe_rgb();
+        return decode_jpeg(data + img.offset, img.length, maxW, maxH, sink, headerOnly, outW, outH);
     }
     if (!tiff_header(data, size)) {
         gOutcome.unsupported = true;  // neither a raw file with a JPEG preview nor a DNG
         return false;
     }
     return decode_dng_sdk(data, size, maxW, maxH, sink, headerOnly, outW, outH);
+}
+
+bool dng_turned(const uint8_t* data, size_t size) {
+    Stream stream(data, size);
+    piex::PreviewImageData preview;
+    return find_jpeg_preview(&stream, &preview) > 0;
 }
 
 bool warm_up_dng() {

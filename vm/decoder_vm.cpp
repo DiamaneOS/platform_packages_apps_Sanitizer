@@ -295,6 +295,17 @@ bool gStraightPixels = false;
 bool gPackedAvif = false;
 bool gJpegRows = false;  // kOpJpegRows: the whole image as one region, any size
 
+// The turn and the mirror of a decode: the file's orientation, as Android's codec for the format applies it. A raw
+// file is turned only when its JPEG preview is the image (dng_turned).
+void set_turn(uint32_t format, const uint8_t* data, size_t size, const Meta* m, bool mirror) {
+    gRotation = m != nullptr && m->orientation > 0 ? static_cast<uint32_t>(m->orientation) : 0;
+    gFlip = mirror;
+    if (format == kFormatDng && !dng_turned(data, size)) {
+        gRotation = 0;
+        gFlip = false;
+    }
+}
+
 uint32_t gGainW = 0, gGainH = 0;
 bool gGainPass = false;
 bool gGainPixels = false;
@@ -2011,8 +2022,7 @@ constexpr size_t kPrefixBytes = 1u << 20;
     // first.
     bool mirror = false;
     read_metadata(data, size, format, m, &mirror);
-    gRotation = m->orientation > 0 ? static_cast<uint32_t>(m->orientation) : 0;
-    gFlip = mirror;
+    set_turn(format, data, size, m, mirror);
     if (gStraightPixels) {
         gRotation = 0;
         gFlip = false;
@@ -3091,8 +3101,7 @@ int bench(int argc, char** argv) {
             Meta* m = static_cast<Meta*>(arena_calloc(1, sizeof(Meta)));
             bool mirror = false;
             if (m != nullptr) read_metadata(data, size, format, m, &mirror);
-            gRotation = m != nullptr && m->orientation > 0 ? static_cast<uint32_t>(m->orientation) : 0;
-            gFlip = mirror;
+            set_turn(format, data, size, m, mirror);
             bool ok = decode_any(format, data, size, bw, bh, &sink, bw == 0 || bh == 0, &w, &h);
             uint32_t msg[3] = {ok ? 1u : 0u, static_cast<uint32_t>(arena_peak() >> 10), gOutcome.unsupported};
             (void)!write(0, msg, sizeof(msg));
